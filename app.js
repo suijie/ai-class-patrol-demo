@@ -6,6 +6,7 @@
   const portal = document.getElementById('portal');
   const seed = window.AIPCDemoData;
 
+  let storageNotice = '';
   let db = loadDB();
   const ui = {
     role: 'school',
@@ -17,7 +18,7 @@
     dashboardTypeId: 'all',
     cluePage: 1,
     cluePageSize: 20,
-    clueFilters: { schoolIds: [], roomIds: [], teacherIds: [], classIds: [], subjects: [], category: 'all', typeIds: [], anomalyStatus: 'all', completeness: 'all', days: 30, rangeStart: '', rangeEnd: '', keyword: '' },
+    clueFilters: { schoolIds: [], roomIds: [], teacherIds: [], classIds: [], subjects: [], classroomTypes: [], analysisScene: 'all', category: 'all', typeIds: [], anomalyStatus: 'all', analysisStatus: 'all', completeness: 'all', days: 30, rangeStart: '', rangeEnd: '', keyword: '' },
     taskPage: 1,
     taskPageSize: 7,
     taskFilters: { schoolId: 'all', roomId: 'all', status: 'all' },
@@ -29,6 +30,8 @@
     camera: {},
     detailPlayback: {},
     playerPrimary: {},
+    mediaState: {},
+    mediaFailures: {},
     analysisDrawer: {},
     anomalyEditor: {},
     ruleDrafts: {},
@@ -36,33 +39,83 @@
   };
 
   function loadDB() {
+    let raw = null;
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
+      raw = localStorage.getItem(STORAGE_KEY);
+    } catch {
+      loadDB.blockWrites = true;
+      storageNotice = '无法读取本机记录，已保留原存储；当前为临时演示，请检查存储设置后刷新。';
+    }
+    if (raw) {
+      try {
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.schemaVersion === 20) {
-          parsed.demoVersion = seed.DEMO_VERSION;
-          return parsed;
+        if (!parsed || ![20,21].includes(parsed.schemaVersion) || !['sessions','clues','tasks','schools','people','classes','rooms','anomalyTypes'].every((key) => Array.isArray(parsed[key])) || !parsed.rules || typeof parsed.rules !== 'object') throw new Error('Unsupported saved data');
+        const requiresBackup = parsed.schemaVersion === 20;
+        seed.upgradeData(parsed);
+        parsed.demoVersion = seed.DEMO_VERSION;
+        reconcileExportRecords(parsed, new Date());
+        if (requiresBackup) loadDB.pendingBackup = raw;
+        try {
+          if (loadDB.pendingBackup) {
+            if (!localStorage.getItem(`${STORAGE_KEY}:before-v065`)) localStorage.setItem(`${STORAGE_KEY}:before-v065`, loadDB.pendingBackup);
+            loadDB.pendingBackup = null;
+          }
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
+        } catch {
+          storageNotice = '本机存储受限，原有记录未被替换；当前已载入原有修改，后续保存将重试。';
         }
+        return parsed;
+      } catch {
+        loadDB.blockWrites = true;
+        storageNotice = '本机记录暂时无法读取或升级，原始记录已保留；当前临时演示不会覆盖它。';
       }
-    } catch (error) {
-      console.warn('无法读取本地演示数据', error);
     }
     const fresh = seed.createSeedData();
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
+    reconcileExportRecords(fresh, new Date());
+    if (!loadDB.blockWrites) {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh)); }
+      catch { storageNotice = '本机存储不可用，当前为临时演示；保存失败会明确提示。'; }
+    }
     return fresh;
   }
 
   function saveDB() {
-    syncFormalIssues();
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+    const previousIssues = db.formalIssues;
+    try {
+      if (loadDB.blockWrites) throw new Error('Original saved data is protected');
+      if (loadDB.pendingBackup) {
+        if (!localStorage.getItem(`${STORAGE_KEY}:before-v065`)) localStorage.setItem(`${STORAGE_KEY}:before-v065`, loadDB.pendingBackup);
+        loadDB.pendingBackup = null;
+      }
+      syncFormalIssues();
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+      storageNotice = '';
+      return true;
+    } catch {
+      db.formalIssues = previousIssues;
+      toast(loadDB.blockWrites ? '原有记录已保护，请检查存储后刷新；恢复演示数据需单独确认。' : '未能保存到本机，请检查浏览器存储设置后重试。', 'error');
+      return false;
+    }
   }
 
   function resetDB() {
+    const previous = db;
+    const previousProtection = { blockWrites: loadDB.blockWrites, pendingBackup: loadDB.pendingBackup };
     db = seed.createSeedData();
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+    reconcileExportRecords(db, new Date());
+    loadDB.blockWrites = false;
+    loadDB.pendingBackup = null;
+    if (!saveDB()) { db = previous; Object.assign(loadDB, previousProtection); return false; }
     ui.clueDrafts = {};
     ui.ruleDrafts = {};
+    ui.mediaState = {};
+    ui.mediaFailures = {};
+    ui.analysisDrawer = {};
+    ui.anomalyEditor = {};
+    ui.activeAnomaly = {};
+    ui.detailPlayback = {};
+    scheduleExportProgress();
+    return true;
   }
 
   function clone(value) { return JSON.parse(JSON.stringify(value)); }
@@ -105,21 +158,71 @@
     const anomalyType = type(typeId);
     return anomalyType?.scene === 'break' || anomalyType?.category === 'student_break' ? '课间' : '课堂';
   }
+  function analysisSceneMatches(typeId, selectedScene) {
+    if (!selectedScene || selectedScene === 'all') return true;
+    if (!type(typeId)) return false;
+    return selectedScene === 'break' ? anomalyScene(typeId) === '课间' : anomalyScene(typeId) === '课堂';
+  }
+  function classroomTypeOptions(selectedTypes) {
+    const values = selectedValues(selectedTypes);
+    const current = values.length === 1 ? values[0] : values.length > 1 ? '__multiple__' : 'all';
+    const multiple = values.length > 1 ? `<option value="__multiple__" selected disabled>已选 ${values.length} 项课堂类型</option>` : '';
+    return `${multiple}${option('all', '全部课堂类型', current)}${(seed.classroomTypes || ['授课', '随堂练习', '全堂考试']).map((item) => option(item, item, current)).join('')}`;
+  }
   function lessonSceneBounds(ss) {
     const durationSeconds = Math.max(1, ss.duration * 60);
-    const breakSeconds = Math.min(600, Math.floor(durationSeconds / 3));
-    return { durationSeconds, classStart: breakSeconds, classEnd: Math.max(breakSeconds, durationSeconds - breakSeconds) };
+    const snapshot = taskForSession(ss.id)?.ruleSnapshot || {};
+    const pre = Number(snapshot.preClassMinutes ?? 10) * 60;
+    const post = Number(snapshot.postClassMinutes ?? 10) * 60;
+    const start = new Date(ss.startAt).getTime();
+    const end = start + durationSeconds * 1000;
+    const adjacent = db.sessions.filter(item => item.id !== ss.id && item.schoolId === ss.schoolId && item.roomId === ss.roomId);
+    const previousEnds = adjacent.map(item => new Date(item.startAt).getTime() + item.duration * 60000).filter(value => value <= start);
+    const followingStarts = adjacent.map(item => new Date(item.startAt).getTime()).filter(value => value >= end);
+    const previousGap = previousEnds.length ? (start - Math.max(...previousEnds)) / 1000 : pre;
+    const followingGap = followingStarts.length ? (Math.min(...followingStarts) - end) / 1000 : post;
+    const windowStart = Math.max(-pre, -previousGap, Number(ss.availableVideoStartSecond ?? -1200));
+    const windowEnd = Math.min(durationSeconds + post, durationSeconds + followingGap, Number(ss.availableVideoEndSecond ?? durationSeconds + 1200));
+    return { durationSeconds, classStart: 0, classEnd: durationSeconds, windowStart, windowEnd };
   }
   function occurrenceMatchesScene(typeId, occurredSecond, ss) {
-    const { durationSeconds, classStart, classEnd } = lessonSceneBounds(ss);
+    const { windowStart, windowEnd, classStart, classEnd } = lessonSceneBounds(ss);
+    if (occurredSecond == null || typeof occurredSecond === 'boolean' || String(occurredSecond).trim() === '') return false;
     const second = Number(occurredSecond);
-    if (!Number.isFinite(second) || second < 0 || second > durationSeconds) return false;
+    if (!Number.isInteger(second) || second < windowStart || second >= windowEnd) return false;
     const isBreak = second < classStart || second >= classEnd;
     return anomalyScene(typeId) === '课间' ? isBreak : !isBreak;
   }
   function defaultOccurrenceSecond(typeId, ss) {
-    const { durationSeconds, classStart, classEnd } = lessonSceneBounds(ss);
-    return anomalyScene(typeId) === '课间' ? Math.min(300, Math.max(60, classStart - 60)) : Math.min(classEnd - 60, classStart + 120, durationSeconds - 60);
+    const { windowStart, windowEnd, classEnd } = lessonSceneBounds(ss);
+    return anomalyScene(typeId) === '课间' ? (windowStart < 0 ? Math.max(windowStart, -120) : Math.min(windowEnd, classEnd + 120)) : Math.min(classEnd - 1, 120);
+  }
+  function lessonClock(ss, second) {
+    if (!Number.isFinite(Number(second))) return '—';
+    const date = new Date(new Date(ss.startAt).getTime() + Number(second) * 1000);
+    return [date.getHours(), date.getMinutes(), date.getSeconds()].map(value => String(value).padStart(2, '0')).join(':');
+  }
+  function clockToLessonSecond(ss, value) {
+    const match = /^(\d{2}):(\d{2}):(\d{2})$/.exec(value || '');
+    if (!match || Number(match[1]) > 23 || Number(match[2]) > 59 || Number(match[3]) > 59) return NaN;
+    const start = new Date(ss.startAt), date = new Date(start);
+    date.setHours(Number(match[1]), Number(match[2]), Number(match[3]), 0);
+    const base = (date - start) / 1000;
+    const bounds = lessonSceneBounds(ss);
+    return [base, base - 86400, base + 86400].find(second => second >= bounds.windowStart && second <= bounds.windowEnd) ?? NaN;
+  }
+  function cameraAvailable(ss, camera, second) {
+    if (ss.videoDeleted || ss.videoAvailability?.[camera] === false || ui.mediaFailures[ss.id]?.[camera]) return false;
+    const status = taskForSession(ss.id)?.videoStatus;
+    if (['waiting', 'deleted', 'unavailable'].includes(status)) return false;
+    return !(ss.videoUnavailableRanges || []).some(range => range.camera === camera && second >= range.startSecond && second < range.endSecond);
+  }
+  function canReplayLesson(ss, second) {
+    const bounds = lessonSceneBounds(ss);
+    return second >= bounds.windowStart && second <= bounds.windowEnd && ['teacher','students','computer'].some(camera => cameraAvailable(ss, camera, second));
+  }
+  function canReplayAnyLesson(ss) {
+    return ['teacher','students','computer'].some(camera => cameraAvailable(ss, camera, 0));
   }
   function categoryMatches(category, selected) { return selected === 'all' || (db.categoryGroups[selected]?.categoryIds || [selected]).includes(category); }
   function categoryFilterOptions(selected) { return Object.entries(db.categoryGroups).map(([id, meta]) => option(id, meta.label, selected)).join(''); }
@@ -146,14 +249,22 @@
   function todayDiff(value) {
     return (new Date(seed.DEMO_NOW).getTime() - new Date(value).getTime()) / 86400000;
   }
-  function inDays(value, days) { return todayDiff(value) >= 0 && todayDiff(value) <= days; }
+  function inDays(value, days) {
+    const bounds = dateRangeBounds(days, '', '');
+    const key = dateKey(value);
+    return key >= bounds.start && key <= bounds.end;
+  }
   function dateKey(value) { return fmtDate(value, false); }
   function dateOffset(days) { const d = new Date(seed.DEMO_NOW); d.setDate(d.getDate() - days); return dateKey(d); }
+  function dateRangeBounds(days, start, end) {
+    if (start && end) return { start, end };
+    return { start: dateOffset(Math.max(0, Number(days) - 1)), end: dateKey(seed.DEMO_NOW) };
+  }
   function inDateRange(value, days, start, end) {
-    const key = dateKey(value);
-    if (start && end) return key >= start && key <= end;
     if (days === 'all') return true;
-    return inDays(value, days);
+    const key = dateKey(value);
+    const bounds = dateRangeBounds(days, start, end);
+    return key >= bounds.start && key <= bounds.end;
   }
   function rangeLabel(days, start, end) { return start && end ? `${start} 至 ${end}` : `近 ${days} 天`; }
   function rangeSpanDays(days, start, end) {
@@ -274,9 +385,11 @@
     const baseline = normalizedAnomalies(clueItem.aiBaseline || []);
     const sourceTask = task(clueItem.taskId);
     const unavailableCount = (sourceTask?.failures || []).filter((item) => item.typeId && item.typeId !== 'all').length;
+    const analysisStatus = sourceTask?.status === 'failed' ? 'failed' : unavailableCount ? 'partial' : 'success';
     return {
       anomalyStatus: current.length ? 'issue' : 'none',
-      completeness: unavailableCount ? 'partial' : 'complete',
+      analysisStatus,
+      completeness: analysisStatus === 'partial' ? 'partial' : 'complete',
       issueCount: current.length,
       unavailableCount,
       adjusted: JSON.stringify(current) !== JSON.stringify(baseline)
@@ -290,7 +403,7 @@
 
   function resultStatusTags(clueItem, anomalies) {
     const state = resultState(clueItem, anomalies);
-    return `${tag([state.anomalyStatus === 'issue' ? '有异常' : '无异常', state.anomalyStatus === 'issue' ? 'red' : 'green'])}${tag([state.completeness === 'partial' ? '部分分析异常' : '分析完整', state.completeness === 'partial' ? 'orange' : 'blue'])}`;
+    return `${tag([state.anomalyStatus === 'issue' ? '有异常' : '无异常', state.anomalyStatus === 'issue' ? 'red' : 'green'])}${tag([state.analysisStatus === 'partial' ? '部分成功' : state.analysisStatus === 'failed' ? '全部失败' : '分析成功', state.analysisStatus === 'success' ? 'blue' : 'orange'])}`;
   }
 
   function syncFormalIssues() {
@@ -317,9 +430,68 @@
     setTimeout(() => el.remove(), 3200);
   }
 
-  function closePortal() {
-    portal.innerHTML = '';
+  function resultEditFields(items) {
+    return (items || []).map((item) => ({ id: item.id, typeId: item.typeId, occurredSecond: item.occurredSecond, deleted: Boolean(item.deleted) }));
+  }
+
+  function hasClueChanges(draft) {
+    if (!draft) return false;
+    return JSON.stringify(resultEditFields(draft.anomalies)) !== JSON.stringify(draft._baseAnomalies || resultEditFields(clue(draft.id)?.anomalies));
+  }
+
+  function hasUnsavedClueDraft(draft) {
+    return hasClueChanges(draft) || Boolean(draft?._editReason?.trim()) || Object.entries(draft?._timeInputs || {}).some(([id, value]) => {
+      const original = draft._baseAnomalies?.find((item) => item.id === id);
+      return original && value !== lessonClock(session(draft.sessionId), original.occurredSecond);
+    });
+  }
+
+  function clearClueDraft(id) {
+    delete ui.clueDrafts[id];
+    Object.keys(ui.anomalyEditor).filter((key) => key.startsWith(`${id}:`)).forEach((key) => delete ui.anomalyEditor[key]);
+  }
+
+  function hasUnsavedChanges() {
+    return Boolean(ui.portalGuard?.isDirty?.() || ui.pendingLeaveGuard?.isDirty?.()) || Object.values(ui.clueDrafts).some(hasUnsavedClueDraft) || Object.entries(ui.ruleDrafts).some(([id, draft]) => JSON.stringify(draft) !== JSON.stringify(db.rules[id]));
+  }
+
+  function discardUnsavedChanges() {
+    ui.portalGuard?.discard?.();
+    ui.pendingLeaveGuard?.discard?.();
+    ui.portalGuard = null;
+    ui.pendingLeaveGuard = null;
+    Object.keys(ui.clueDrafts).forEach(clearClueDraft);
+    ui.ruleDrafts = {};
     ui.analysisDrawer = {};
+  }
+
+  function confirmDiscard(onDiscard) {
+    const previousNodes = Array.from(portal.childNodes);
+    const previousGuard = ui.portalGuard;
+    ui.pendingLeaveGuard = previousGuard;
+    const previousDrawers = { ...ui.analysisDrawer };
+    const previousFocus = document.activeElement;
+    showModal({ title: '有未保存修改', body: '<p>离开将放弃本次尚未保存的内容。是否放弃修改？</p>', confirmText: '放弃修改', cancelText: '继续编辑',
+      onCancel: () => { portal.replaceChildren(...previousNodes); ui.portalGuard = previousGuard; ui.pendingLeaveGuard = null; ui.analysisDrawer = previousDrawers; previousFocus?.focus?.(); },
+      onConfirm: () => { onDiscard(); ui.pendingLeaveGuard = null; }
+    });
+  }
+
+  function requestLeave(onLeave) {
+    if (!hasUnsavedChanges()) { onLeave(); return; }
+    confirmDiscard(() => { discardUnsavedChanges(); onLeave(); });
+  }
+
+  function closePortal() {
+    const guard = ui.portalGuard;
+    const id = Object.keys(ui.analysisDrawer).find((key) => ui.analysisDrawer[key]);
+    const finish = () => { portal.innerHTML = ''; ui.portalGuard = null; ui.analysisDrawer = {}; };
+    if (guard?.isDirty?.() || (id && hasUnsavedClueDraft(ui.clueDrafts[id]))) {
+      confirmDiscard(() => { guard?.discard?.(); if (id) clearClueDraft(id); finish(); renderApp(); });
+      return;
+    }
+    if (id) clearClueDraft(id);
+    finish();
   }
 
   function focusPortal(selector) {
@@ -330,7 +502,8 @@
     else applyFocus();
   }
 
-  function showModal({ title, body, confirmText, confirmClass, onConfirm, cancelText }) {
+  function showModal({ title, body, confirmText, confirmClass, onConfirm, cancelText, onCancel }) {
+    ui.portalGuard = null;
     const titleId = `modal-title-${Date.now()}`;
     portal.innerHTML = `<div class="modal-mask">
       <div class="modal" role="dialog" aria-modal="true" aria-labelledby="${titleId}">
@@ -342,16 +515,20 @@
         </div>
       </div>
     </div>`;
-    portal.querySelectorAll('[data-modal-cancel]').forEach((el) => el.addEventListener('click', closePortal));
-    portal.querySelector('.modal-mask').addEventListener('click', (event) => { if (event.target.classList.contains('modal-mask')) closePortal(); });
+    const cancel = () => { portal.innerHTML = ''; ui.modalCancel = null; if (onCancel) onCancel(); };
+    ui.modalCancel = cancel;
+    portal.querySelectorAll('[data-modal-cancel]').forEach((el) => el.addEventListener('click', cancel));
+    portal.querySelector('.modal-mask').addEventListener('click', (event) => { if (event.target.classList.contains('modal-mask')) cancel(); });
     portal.querySelector('[data-modal-confirm]').addEventListener('click', () => {
-      closePortal();
+      portal.innerHTML = ''; ui.modalCancel = null;
       if (onConfirm) onConfirm();
     });
     focusPortal('[data-modal-confirm]');
   }
 
   function showDrawer(title, body) {
+    ui.portalGuard = null;
+    ui.modalCancel = null;
     const titleId = `drawer-title-${Date.now()}`;
     portal.innerHTML = `<div class="drawer-mask"><aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="${titleId}">
       <div class="drawer-header"><div class="drawer-title" id="${titleId}">${escapeHtml(title)}</div><button class="close-btn" data-drawer-close aria-label="关闭抽屉" title="关闭">×</button></div>
@@ -369,8 +546,11 @@
   }
 
   function navigate(path) {
-    location.hash = `#/${path}`;
-    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    if (location.hash === `#/${path}`) return;
+    requestLeave(() => {
+      location.hash = `#/${path}`;
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    });
   }
 
   // 侧栏及顶部操作统一使用 24px 线性图标，颜色继承父级状态（含 active / hover）。
@@ -434,13 +614,16 @@
   function bindGlobal() {
     document.querySelectorAll('[data-nav]').forEach((el) => el.addEventListener('click', () => navigate(el.dataset.nav)));
     document.querySelectorAll('[data-role]').forEach((el) => el.addEventListener('click', () => {
-      ui.role = el.dataset.role;
-      if (ui.role === 'school') ui.schoolId = ui.schoolId || 's1';
-      renderApp();
+      requestLeave(() => {
+        ui.role = el.dataset.role;
+        if (ui.role === 'school') ui.schoolId = ui.schoolId || 's1';
+        ui.analysisDrawer = {};
+        renderApp();
+      });
     }));
     const refresh = document.querySelector('[data-action="refresh"]');
-    if (refresh) refresh.addEventListener('click', () => { showModal({title:'恢复演示数据',body:'<div class="warning-box">将清除当前浏览器内的规则修改和结果调整，并恢复为固定演示数据。</div>',confirmText:'确认恢复',onConfirm:()=>{resetDB();renderApp();toast('演示数据已恢复');}}); });
-    document.querySelector('[data-action="guide"]')?.addEventListener('click', showDemoGuide);
+    if (refresh) refresh.addEventListener('click', () => requestLeave(() => { showModal({title:'恢复演示数据',body:'<div class="warning-box">将清除当前浏览器内的规则修改和结果调整，并恢复为固定演示数据。</div>',confirmText:'确认恢复',onConfirm:()=>{if(!resetDB())return;renderApp();toast('演示数据已恢复');}}); }));
+    document.querySelector('[data-action="guide"]')?.addEventListener('click', () => requestLeave(showDemoGuide));
   }
 
   function showDemoGuide() {
@@ -459,7 +642,7 @@
   }
 
   function metricCard(label, value, unit, color, drillable) {
-    return `<div class="metric-card${drillable ? ' clickable' : ''}" ${drillable ? 'data-down-clues="1" role="button" tabindex="0" aria-label="查看' + escapeHtml(label) + '明细"' : ''} style="--metric-soft:${color || '#eef4ff'}"><div class="metric-label">${label}</div><div class="metric-value">${value}<span class="metric-unit">${unit || ''}</span></div></div>`;
+    return `<div class="metric-card${drillable ? ' clickable' : ''}" ${drillable ? 'data-down-clues="' + escapeHtml(typeof drillable === 'string' ? drillable : 'matching') + '" role="button" tabindex="0" aria-label="查看' + escapeHtml(label) + '明细"' : ''} style="--metric-soft:${color || '#eef4ff'}"><div class="metric-label">${label}</div><div class="metric-value">${value}<span class="metric-unit">${unit || ''}</span></div></div>`;
   }
 
   function lineChart(values) {
@@ -502,11 +685,27 @@
     return snapshot?.enabledTypes ? snapshot : db.rules[ss?.schoolId] || { enabledTypes: {}, criteria: {} };
   }
 
+  function sessionMatchesRuleScope(ss, category, typeIds) {
+    const enabledTypes = ruleSnapshotForSession(ss.id).enabledTypes || {};
+    const selectedTypes = selectedValues(typeIds);
+    if (selectedTypes.length) return selectedTypes.some((id) => enabledTypes[id] === true && categoryMatches(type(id)?.category, category));
+    if (category !== 'all') return db.anomalyTypes.some((item) => categoryMatches(item.category, category) && enabledTypes[item.id] === true);
+    return true;
+  }
+
+  function sessionHasAvailableVideo(ss) {
+    if (ss.videoDeleted) return false;
+    const videoStatus = taskForSession(ss.id)?.videoStatus;
+    if (['waiting', 'deleted', 'unavailable', 'missing', 'failed'].includes(videoStatus)) return false;
+    if (ss.videoAvailability) return ['teacher', 'students', 'computer'].some((camera) => ss.videoAvailability[camera] !== false);
+    return videoStatus === 'ready' || room(ss.roomId)?.hasVideo === true;
+  }
+
   function dashboardPeriods(days, start, end) {
-    const rangeEnd = rangeEndDate(end);
-    const rangeStart = start ? new Date(`${start}T12:00:00`) : new Date(rangeEnd);
-    if (!start) rangeStart.setDate(rangeStart.getDate() - Math.max(0, Number(days) - 1));
-    const span = rangeSpanDays(days, start, end);
+    const bounds = dateRangeBounds(days, start, end);
+    const rangeEnd = new Date(`${bounds.end}T12:00:00`);
+    const rangeStart = new Date(`${bounds.start}T12:00:00`);
+    const span = rangeSpanDays(days, bounds.start, bounds.end);
     const periods = [];
     if (span <= 31) {
       const cursor = new Date(rangeStart);
@@ -543,23 +742,21 @@
   function dashboardPage() {
     const schoolIds = currentSchoolIds();
     const rangedSessions = db.sessions.filter((s) => schoolIds.includes(s.schoolId) && inDateRange(s.startAt, ui.dashboardDays, ui.dashboardRange.start, ui.dashboardRange.end));
-    const sessionMatchesRuleScope = (ss) => {
-      if (ui.dashboardTypeId !== 'all') return ruleSnapshotForSession(ss.id).enabledTypes?.[ui.dashboardTypeId] !== false;
-      if (ui.dashboardCategory !== 'all') {
-        return db.anomalyTypes.some((item) => categoryMatches(item.category, ui.dashboardCategory) && ruleSnapshotForSession(ss.id).enabledTypes?.[item.id] !== false);
-      }
-      return true;
-    };
-    const sessions = rangedSessions.filter(sessionMatchesRuleScope);
+    // 看板只按时间范围汇总；问题分类和具体指标属于分析结果页的查询条件。
+    // 即使旧会话残留了看板筛选状态，也不能让看板统计悄悄变成部分指标口径。
+    ui.dashboardCategory = 'all';
+    ui.dashboardTypeId = 'all';
+    const sessions = rangedSessions;
+    const videoSessions = sessions.filter(sessionHasAvailableVideo);
     const sessionIds = new Set(sessions.map((s) => s.id));
     const clues = db.clues.filter((c) => sessionIds.has(c.sessionId));
     const allScopedAnomalies = clues.flatMap((c) => c.anomalies.filter((a) => !a.deleted).map((a) => ({ ...a, clueId: c.id, sessionId: c.sessionId })));
-    const anomalies = allScopedAnomalies.filter((item) => (ui.dashboardCategory === 'all' || categoryMatches(type(item.typeId)?.category, ui.dashboardCategory)) && (ui.dashboardTypeId === 'all' || item.typeId === ui.dashboardTypeId));
+    const anomalies = allScopedAnomalies;
     const abnormalSessionIds = new Set(anomalies.map((item) => item.sessionId));
     const abnormalClassrooms = clues.filter((item) => abnormalSessionIds.has(item.sessionId));
     const completed = clues;
     const isRegionSummary = ui.role === 'region' && (!ui.dashboardSchoolId || ui.dashboardSchoolId === 'all');
-    const metrics = [['有视频课堂数', sessions.length, '节', false], ['已形成结果课堂数', completed.length, '节', true], ['异常课堂数', abnormalClassrooms.length, '节', true], ['当前有效异常项数', anomalies.length, '项', true]];
+    const metrics = [['有视频课堂数', videoSessions.length, '节', false], ['分析课堂数', completed.length, '节', 'formed'], ['异常课堂数', abnormalClassrooms.length, '节', 'abnormal'], ['异常个数', anomalies.length, '项', 'abnormal-items']];
     const periods = dashboardPeriods(ui.dashboardDays, ui.dashboardRange.start, ui.dashboardRange.end);
     const trend = periods.map((period) => ({ label: period.label, value: anomalies.filter((item) => anomalyInPeriod(item, period)).length }));
     const classroomTrend = periods.map((period) => ({ label: period.label, value: unique(anomalies.filter((item) => anomalyInPeriod(item, period)).map((item) => item.sessionId)).length }));
@@ -572,6 +769,9 @@
     });
     const typeDistribution = Object.entries(typeCounts).sort((a,b) => b[1]-a[1]).map(([id,value]) => ({ label: type(id)?.label || id, value }));
     const categoryDistribution = Object.entries(categoryCounts).sort((a,b) => b[1]-a[1]).map(([id,value]) => ({ label: db.categoryGroups[id]?.label || id, value }));
+    const classroomTypeCounts = { '授课': 0, '练习课': 0 };
+    completed.forEach((item) => { classroomTypeCounts[item.classroomType === '授课' ? '授课' : '练习课'] += 1; });
+    const classroomTypeDistribution = Object.entries(classroomTypeCounts).map(([label, value]) => ({ label, value }));
     const teacherRanks = rankEntities(anomalies, 'teacher');
     const classRanks = rankEntities(anomalies, 'class');
     const schoolOverview = schoolIds.map((schoolId) => {
@@ -580,7 +780,7 @@
       return {
         id: schoolId,
         name: school(schoolId).name,
-        videoClasses: schoolSessions.length,
+        videoClasses: schoolSessions.filter(sessionHasAvailableVideo).length,
         analyzedClasses: completed.filter((item) => schoolSessionIds.has(item.sessionId)).length,
         abnormalClasses: abnormalClassrooms.filter((item) => schoolSessionIds.has(item.sessionId)).length,
         anomalyCount: anomalies.filter((a) => schoolSessionIds.has(a.sessionId)).length
@@ -590,9 +790,7 @@
     let currentSchoolRank = 0;
     schoolOverview.forEach((item) => { if (item.anomalyCount !== previousSchoolValue) currentSchoolRank += 1; item.rank = currentSchoolRank; previousSchoolValue = item.anomalyCount; });
     const focusClues = clues.filter((clue) => {
-      const activeAnomalies = clue.anomalies.filter((item) => !item.deleted);
-      return (ui.dashboardCategory === 'all' || activeAnomalies.some((item) => categoryMatches(type(item.typeId)?.category, ui.dashboardCategory)))
-        && (ui.dashboardTypeId === 'all' || activeAnomalies.some((item) => item.typeId === ui.dashboardTypeId));
+      return Boolean(clue);
     }).sort((a,b) => new Date(session(b.sessionId).startAt)-new Date(session(a.sessionId).startAt)).slice(0,10);
     const isSchoolDrilldown = ui.role === 'region' && ui.dashboardSchoolId && ui.dashboardSchoolId !== 'all';
     const currentLabel = ui.role === 'region' ? (isSchoolDrilldown ? school(ui.dashboardSchoolId).name : '青川区区域汇总') : school(ui.schoolId).name;
@@ -601,18 +799,17 @@
       : `${escapeHtml(currentLabel)} · ${rangeLabel(ui.dashboardDays, ui.dashboardRange.start, ui.dashboardRange.end)}，按课堂开始时间统计`;
 
     const rankCards = `<div class="grid-even"><div class="card"><div class="card-header"><div><div class="card-title">教师异常前 10</div><span class="muted">按教师课堂行为异常项总数</span></div><button class="text-link" data-view-rank="teacher">查看全部</button></div><div class="card-body">${rankList(teacherRanks.slice(0,10), isRegionSummary)}</div></div><div class="card"><div class="card-header"><div><div class="card-title">班级异常前 10</div><span class="muted">按该班课堂全部异常项总数</span></div><button class="text-link" data-view-rank="class">查看全部</button></div><div class="card-body">${rankList(classRanks.slice(0,10), isRegionSummary)}</div></div></div>`;
-    const schoolOverviewCard = isRegionSummary ? `<div class="card dashboard-school-overview"><div class="card-header"><div class="card-title">学校巡课概览</div><button class="text-link" data-view-rank="school">查看全部</button></div><div class="school-overview"><div class="school-overview-head"><span></span><span>学校</span><span>有视频课堂</span><span>已形成结果</span><span>异常课堂 / 异常项</span></div>${schoolOverview.slice(0,10).map((item) => `<button type="button" class="school-overview-row" data-school-down="${item.id}" aria-label="查看${escapeHtml(item.name)}巡课看板"><span class="rank-no">${item.rank}</span><span class="school-overview-name">${escapeHtml(item.name)}<i>›</i></span><span>${item.videoClasses} 节</span><span>${item.analyzedClasses} 节</span><span class="rank-value">${item.abnormalClasses} / ${item.anomalyCount}</span></button>`).join('')}</div></div>` : '';
+    const schoolOverviewCard = isRegionSummary ? `<div class="card dashboard-school-overview"><div class="card-header"><div class="card-title">学校巡课概览</div><button class="text-link" data-view-rank="school">查看全部</button></div><div class="school-overview"><div class="school-overview-head"><span></span><span>学校</span><span>有视频课堂</span><span>分析课堂数</span><span>异常课堂 / 异常个数</span></div>${schoolOverview.slice(0,10).map((item) => `<button type="button" class="school-overview-row" data-school-down="${item.id}" aria-label="查看${escapeHtml(item.name)}巡课看板"><span class="rank-no">${item.rank}</span><span class="school-overview-name">${escapeHtml(item.name)}<i>›</i></span><span>${item.videoClasses} 节</span><span>${item.analyzedClasses} 节</span><span class="rank-value">${item.abnormalClasses} / ${item.anomalyCount}</span></button>`).join('')}</div></div>` : '';
     const html = `<section class="page-body">
       <div class="page-header"><div>${isSchoolDrilldown ? `<nav class="dashboard-breadcrumb" aria-label="看板层级"><button type="button" id="return-region-summary">区域汇总</button><span>／</span><strong>${escapeHtml(currentLabel)}</strong></nav>` : ''}<h1 class="page-title">巡课看板</h1><div class="page-subtitle">${dashboardSubtitle}</div></div><div class="page-actions"><span class="muted">数据更新于 ${fmtDate(seed.DEMO_NOW)}</span></div></div>
       <div class="filter-bar">
         ${ui.role === 'region' ? `<select class="control" id="dashboard-school">${option('all','区域汇总',ui.dashboardSchoolId||'all')}${db.schools.map((s) => option(s.id,s.name,ui.dashboardSchoolId)).join('')}</select>` : ''}
         ${dateRangeControl('dashboard', ui.dashboardDays, ui.dashboardRange.start, ui.dashboardRange.end)}
-        <select class="control" id="dashboard-category">${option('all','全部问题',ui.dashboardCategory)}${categoryFilterOptions(ui.dashboardCategory)}</select>
-        <select class="control" id="dashboard-type">${option('all','全部指标',ui.dashboardTypeId)}${db.anomalyTypes.filter((item)=>ui.dashboardCategory==='all'||categoryMatches(item.category,ui.dashboardCategory)).map((item)=>option(item.id,item.label,ui.dashboardTypeId)).join('')}</select>
       </div>
       <div class="metrics">${metrics.map((m,i) => metricCard(m[0],m[1],m[2],['#eef4ff','#effaf4','#fff6e7','#f4efff','#fff0f1','#edf7ff'][i],m[3])).join('')}</div>
-      <div class="grid-2"><div class="card"><div class="card-header"><div class="card-title">异常课堂数趋势</div></div><div class="card-body chart-box">${lineChart(classroomTrend)}</div></div><div class="card"><div class="card-header"><div class="card-title">当前有效异常项数趋势</div></div><div class="card-body chart-box">${lineChart(trend)}</div></div></div>
+      <div class="grid-2"><div class="card"><div class="card-header"><div class="card-title">异常课堂数趋势</div></div><div class="card-body chart-box">${lineChart(classroomTrend)}</div></div><div class="card"><div class="card-header"><div class="card-title">异常个数趋势</div></div><div class="card-body chart-box">${lineChart(trend)}</div></div></div>
       <div class="card dashboard-distribution-card"><div class="card-header"><div class="card-title">问题分布（一级分类与指标）</div><button class="text-link" data-down-clues>查看明细</button></div>${anomalies.length ? `<div class="card-body distribution-grid"><section><h3>一级分类</h3>${donut(categoryDistribution)}</section><section><h3>具体指标</h3>${donut(typeDistribution)}</section></div>` : '<div class="empty-state"><div>当前筛选范围内暂无异常分布</div></div>'}</div>
+      <div class="card dashboard-classroom-type-card"><div class="card-header"><div><div class="card-title">课堂类型分布</div><span class="muted">按已形成结果课堂统计</span></div></div>${completed.length ? `<div class="card-body">${donut(classroomTypeDistribution)}</div>` : '<div class="empty-state"><div>当前筛选范围内暂无课堂类型数据</div></div>'}</div>
       ${schoolOverviewCard}
       ${rankCards}
       <div class="card"><div class="card-header"><div class="card-title">最新分析结果</div><button class="text-link" id="view-all-clues">查看全部</button></div>${focusClues.length ? dashboardClueTable(focusClues) : '<div class="empty-state"><div class="empty-icon">□</div><div>当前筛选范围内暂无巡课数据</div></div>'}</div>
@@ -621,12 +818,10 @@
       const bindChange = (id, fn) => { const el=document.getElementById(id); if(el) el.addEventListener('change', () => { fn(el.value); renderApp(); }); };
       bindChange('dashboard-school', (v) => { ui.dashboardSchoolId=v; });
       bindDateRangeControl('dashboard', ({ days, start, end }) => { ui.dashboardDays=days; ui.dashboardRange={ start, end }; renderApp(); });
-      bindChange('dashboard-category', (v) => { ui.dashboardCategory=v; ui.dashboardTypeId='all'; });
-      bindChange('dashboard-type', (v) => { ui.dashboardTypeId=v; });
-      const openDashboardClues = () => { applyDashboardClueContext(); navigate('clues'); };
+      const openDashboardClues = (scope) => { applyDashboardClueContext(scope); navigate('clues'); };
       document.querySelectorAll('[data-down-clues]').forEach((el) => {
-        el.addEventListener('click', openDashboardClues);
-        el.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openDashboardClues(); } });
+        el.addEventListener('click', () => openDashboardClues(el.dataset.downClues));
+        el.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openDashboardClues(el.dataset.downClues); } });
       });
       document.querySelectorAll('[data-clue-row]').forEach((el) => el.addEventListener('click', () => navigate(`clues/${el.dataset.clueRow}`)));
       document.querySelectorAll('[data-focus-clue]').forEach((el) => el.addEventListener('click', () => navigate(`clues/${el.dataset.focusClue}`)));
@@ -659,10 +854,20 @@
     portal.querySelector('[data-drawer-close-action]')?.addEventListener('click', closePortal);
   }
 
-  function applyDashboardClueContext() {
-    ui.clueFilters.schoolIds = ui.role === 'region' && ui.dashboardSchoolId && ui.dashboardSchoolId !== 'all' ? [ui.dashboardSchoolId] : [];
-    ui.clueFilters.category = ui.dashboardCategory;
-    ui.clueFilters.typeIds = ui.dashboardTypeId === 'all' ? [] : [ui.dashboardTypeId];
+  function applyDashboardClueContext(scope = 'matching') {
+    ui.clueFilters = {
+      schoolIds: ui.role === 'region' && ui.dashboardSchoolId && ui.dashboardSchoolId !== 'all' ? [ui.dashboardSchoolId] : [],
+      roomIds: [], teacherIds: [], classIds: [], subjects: [], classroomTypes: [], analysisScene: 'all', keyword: '',
+      category: 'all',
+      typeIds: [],
+      anomalyStatus: scope === 'abnormal' || scope === 'abnormal-items' ? 'issue' : 'all',
+      analysisStatus: 'all',
+      completeness: 'all',
+      days: ui.dashboardDays,
+      rangeStart: ui.dashboardRange.start,
+      rangeEnd: ui.dashboardRange.end,
+      dashboardResultScope: scope === 'formed' ? 'formed' : scope === 'abnormal-items' ? 'abnormal-items' : ''
+    };
     ui.cluePage = 1;
   }
 
@@ -697,12 +902,12 @@
   }
 
   function showSchoolRankDrawer(items) {
-    const body = `<div class="read-only-banner">按当前有效异常项数排序，常显四项课堂数据。</div><div class="school-rank-drawer"><div class="school-overview-head"><span>名次</span><span>学校</span><span>有视频课堂</span><span>已形成结果</span><span>异常课堂 / 异常项</span></div>${items.map((item)=>`<div class="school-overview-row static"><span class="rank-no">${item.rank}</span><span>${escapeHtml(item.name)}</span><span>${item.videoClasses} 节</span><span>${item.analyzedClasses} 节</span><span>${item.abnormalClasses} / ${item.anomalyCount}</span></div>`).join('')}</div>`;
+    const body = `<div class="read-only-banner">按异常个数排序，常显四项课堂数据。</div><div class="school-rank-drawer"><div class="school-overview-head"><span>名次</span><span>学校</span><span>有视频课堂</span><span>分析课堂数</span><span>异常课堂 / 异常个数</span></div>${items.map((item)=>`<div class="school-overview-row static"><span class="rank-no">${item.rank}</span><span>${escapeHtml(item.name)}</span><span>${item.videoClasses} 节</span><span>${item.analyzedClasses} 节</span><span>${item.abnormalClasses} / ${item.anomalyCount}</span></div>`).join('')}</div>`;
     showDrawer('学校巡课排名', body);
   }
 
   function dashboardClueTable(items) {
-    return `<div class="table-wrap" style="border:0;border-radius:0"><table class="analysis-result-table dashboard-result-table"><thead><tr><th>课堂时间</th>${ui.role==='region'?'<th>学校</th>':''}<th>教师 / 学科</th><th>班级 / 教室</th><th>异常状态</th><th>分析完整性</th><th>分析结果</th><th>操作</th></tr></thead><tbody>${items.map((c) => clueRow(c)).join('')}</tbody></table></div>`;
+    return `<div class="table-wrap" style="border:0;border-radius:0"><table class="analysis-result-table dashboard-result-table"><thead><tr><th>课堂时间</th>${ui.role==='region'?'<th>学校</th>':''}<th>教师 / 学科</th><th>班级 / 教室</th><th>课堂类型</th><th>异常状态</th><th>分析状态</th><th>分析结果</th><th>操作</th></tr></thead><tbody>${items.map((c) => clueRow(c)).join('')}</tbody></table></div>`;
   }
 
   function clueListPage() {
@@ -711,21 +916,30 @@
       : selectedValues(ui.clueFilters.schoolIds).length ? selectedValues(ui.clueFilters.schoolIds) : db.schools.map((s) => s.id);
     let items = db.clues.filter((c) => filterSchoolIds.includes(session(c.sessionId).schoolId));
     const f = ui.clueFilters;
+    f.classroomTypes ||= [];
+    f.analysisScene ||= 'all';
+    const analysisStatusFilter = f.analysisStatus || (f.completeness === 'partial' ? 'partial' : f.completeness === 'complete' ? 'success' : 'all');
     items = items.filter((c) => {
       const ss = session(c.sessionId);
       const activeAnomalies = c.anomalies.filter((item) => !item.deleted);
+      const analysisFailures = (task(c.taskId)?.failures || []).filter((item) => item.typeId && item.typeId !== 'all');
       const anomalyPeople = unique(activeAnomalies.map((a) => a.teacherId));
       const anomalyTypes = unique(activeAnomalies.map((a) => a.typeId));
       const state = resultState(c);
       const keywordText = [person(ss.teacherId)?.name, klass(ss.classId)?.name, room(ss.roomId)?.name].join('');
+      const selectedAnalysisScene = f.analysisScene || 'all';
       return includesSelected(f.roomIds, ss.roomId)
         && (!selectedValues(f.teacherIds).length || selectedValues(f.teacherIds).some((id) => ss.teacherId === id || anomalyPeople.includes(id)))
         && includesSelected(f.classIds, ss.classId)
         && includesSelected(f.subjects, ss.subject)
-        && (f.category === 'all' || activeAnomalies.some((item) => categoryMatches(type(item.typeId)?.category, f.category)))
-        && (!selectedValues(f.typeIds).length || selectedValues(f.typeIds).some((id) => anomalyTypes.includes(id)))
+        && includesSelected(f.classroomTypes, c.classroomType)
+        && (selectedAnalysisScene === 'all' || activeAnomalies.some((item) => analysisSceneMatches(item.typeId, selectedAnalysisScene)) || analysisFailures.some((item) => analysisSceneMatches(item.typeId, selectedAnalysisScene)))
+        && (f.dashboardResultScope === 'formed'
+          ? sessionMatchesRuleScope(ss, f.category, f.typeIds)
+          : (f.category === 'all' || activeAnomalies.some((item) => categoryMatches(type(item.typeId)?.category, f.category)))
+            && (!selectedValues(f.typeIds).length || selectedValues(f.typeIds).some((id) => anomalyTypes.includes(id))))
         && (f.anomalyStatus === 'all' || state.anomalyStatus === f.anomalyStatus)
-        && (f.completeness === 'all' || state.completeness === f.completeness)
+        && (analysisStatusFilter === 'all' || state.analysisStatus === analysisStatusFilter)
         && inDateRange(ss.startAt, f.days, f.rangeStart, f.rangeEnd)
         && (!f.keyword || keywordText.toLowerCase().includes(f.keyword.toLowerCase()));
     });
@@ -740,19 +954,22 @@
     const availableClasses = db.classes.filter((c) => optionSchoolIds.includes(c.schoolId));
     const availablePeople = db.people.filter((p) => p.schoolId && optionSchoolIds.includes(p.schoolId));
     const availableSubjects = unique(db.sessions.filter((item)=>optionSchoolIds.includes(item.schoolId)).map((item)=>item.subject));
-    const activeFilterCount = ['schoolIds','roomIds','teacherIds','classIds','subjects','typeIds'].filter((key)=>selectedValues(f[key]).length).length + ['category','anomalyStatus','completeness'].filter((key)=>f[key] !== 'all').length + ((f.rangeStart && f.rangeEnd) || Number(f.days) !== 30 ? 1 : 0);
+    const activeFilterCount = ['schoolIds','roomIds','teacherIds','classIds','subjects','classroomTypes','typeIds'].filter((key)=>selectedValues(f[key]).length).length + ['category','analysisScene','anomalyStatus','analysisStatus'].filter((key)=>f[key] !== 'all' && f[key] !== undefined).length + ((f.rangeStart && f.rangeEnd) || Number(f.days) !== 30 ? 1 : 0);
     const html = `<section class="page-body">
       <div class="page-header"><div class="result-title-row"><h1 class="page-title">分析结果</h1><span class="result-count-inline">${total}</span></div><div class="page-actions"><button class="btn" id="export-results">导出</button><button class="btn" id="export-records">导出记录</button></div></div>
       <div class="filter-toolbar">
-        <div class="search"><input class="control" id="clue-keyword" value="${escapeHtml(f.keyword)}" placeholder="搜索教师、班级或教室" /></div>
         ${ui.role === 'region' ? `<select class="control" id="clue-quick-school">${option('all','全部学校',selectedValues(f.schoolIds).length===1?f.schoolIds[0]:'all')}${scopedSchools.map((s)=>option(s.id,s.name,selectedValues(f.schoolIds).length===1?f.schoolIds[0]:'all')).join('')}</select>` : ''}
         ${dateRangeControl('clues', f.days, f.rangeStart, f.rangeEnd)}
+        <select class="control" id="clue-classroom-type">${classroomTypeOptions(f.classroomTypes)}</select>
         <select class="control" id="clue-quick-category">${option('all','全部问题',f.category)}${categoryFilterOptions(f.category)}</select>
+        <select class="control" id="clue-analysis-scene">${option('all','全部分析时段',f.analysisScene)}${option('class','课堂分析行为',f.analysisScene)}${option('break','课间分析行为',f.analysisScene)}</select>
         <select class="control" id="clue-anomaly-status">${option('all','全部异常状态',f.anomalyStatus)}${option('issue','有异常',f.anomalyStatus)}${option('none','无异常',f.anomalyStatus)}</select>
-        <select class="control" id="clue-completeness">${option('all','全部完整性',f.completeness)}${option('complete','分析完整',f.completeness)}${option('partial','部分分析异常',f.completeness)}</select>
+        <select class="control" id="clue-analysis-status">${option('all','全部状态',analysisStatusFilter)}${option('success','分析成功',analysisStatusFilter)}${option('partial','部分成功',analysisStatusFilter)}${option('failed','全部失败',analysisStatusFilter)}</select>
         <button class="btn" id="open-clue-filters" aria-label="打开筛选条件">筛选${activeFilterCount ? `<span class="filter-badge">${activeFilterCount}</span>` : ''}</button>
+        <div class="search result-search"><input class="control" id="clue-keyword" value="${escapeHtml(f.keyword)}" placeholder="搜索教师、班级或教室" /></div>
       </div>
-      ${pageItems.length ? `<div class="table-wrap"><table class="analysis-result-table"><thead><tr><th>课堂时间</th>${ui.role==='region'?'<th>学校</th>':''}<th>教师 / 学科</th><th>班级 / 教室</th><th>异常状态</th><th>分析完整性</th><th>分析结果</th><th>操作</th></tr></thead><tbody>
+      ${f.dashboardResultScope === 'formed' ? '<div class="read-only-banner">来自看板“分析课堂数”：按课堂规则启用范围展示，包含无异常和部分分析异常的课堂。</div>' : f.dashboardResultScope === 'abnormal-items' ? '<div class="read-only-banner">来自看板“异常个数”：列表按课堂去重，一节课堂可能包含多项异常。</div>' : ''}
+      ${pageItems.length ? `<div class="table-wrap"><table class="analysis-result-table"><thead><tr><th>课堂时间</th>${ui.role==='region'?'<th>学校</th>':''}<th>教师 / 学科</th><th>班级 / 教室</th><th>课堂类型</th><th>异常状态</th><th>分析状态</th><th>分析结果</th><th>操作</th></tr></thead><tbody>
         ${pageItems.map((c) => clueRow(c)).join('')}</tbody></table></div>` : '<div class="card empty-state"><div class="empty-icon">□</div><div>当前筛选条件下暂无分析结果</div></div>'}
       <div class="pagination"><span class="result-count">共 ${total} 条</span><select class="control" id="clue-page-size">${[20,50,100].map((size)=>option(String(size),`${size} 条/页`,String(ui.cluePageSize))).join('')}</select><button class="page-btn" aria-label="上一页" title="上一页" data-page="${ui.cluePage-1}" ${ui.cluePage===1?'disabled':''}>‹</button>${Array.from({length:pages},(_,i)=>`<button class="page-btn ${ui.cluePage===i+1?'active':''}" aria-label="第 ${i+1} 页" ${ui.cluePage===i+1?'aria-current="page"':''} data-page="${i+1}">${i+1}</button>`).join('')}<button class="page-btn" aria-label="下一页" title="下一页" data-page="${ui.cluePage+1}" ${ui.cluePage===pages?'disabled':''}>›</button></div>
     </section>`;
@@ -762,9 +979,16 @@
       const updateQuickFilter = (id, update) => { document.getElementById(id)?.addEventListener('change', (event) => { update(event.target.value); ui.cluePage=1; renderApp(); }); };
       updateQuickFilter('clue-quick-school', (value) => { ui.clueFilters.schoolIds=value==='all'?[]:[value]; ui.clueFilters.roomIds=[]; ui.clueFilters.teacherIds=[]; ui.clueFilters.classIds=[]; });
       bindDateRangeControl('clues', ({ days, start, end }) => { ui.clueFilters.days=days; ui.clueFilters.rangeStart=start; ui.clueFilters.rangeEnd=end; ui.cluePage=1; renderApp(); });
-      updateQuickFilter('clue-quick-category', (value) => { ui.clueFilters.category=value; ui.clueFilters.typeIds=[]; });
+      updateQuickFilter('clue-classroom-type', (value) => { if (value !== '__multiple__') { ui.clueFilters.classroomTypes=value==='all'?[]:[value]; ui.clueFilters.dashboardResultScope=''; } });
+      updateQuickFilter('clue-quick-category', (value) => { ui.clueFilters.category=value; ui.clueFilters.typeIds=[]; ui.clueFilters.dashboardResultScope=''; });
+      updateQuickFilter('clue-analysis-scene', (value) => {
+        ui.clueFilters.analysisScene=value;
+        const compatible = selectedValues(ui.clueFilters.typeIds).filter((id) => analysisSceneMatches(id, value));
+        if (compatible.length !== selectedValues(ui.clueFilters.typeIds).length) ui.clueFilters.typeIds=compatible;
+        ui.clueFilters.dashboardResultScope='';
+      });
       updateQuickFilter('clue-anomaly-status', (value) => { ui.clueFilters.anomalyStatus=value; });
-      updateQuickFilter('clue-completeness', (value) => { ui.clueFilters.completeness=value; });
+      updateQuickFilter('clue-analysis-status', (value) => { ui.clueFilters.analysisStatus=value; ui.clueFilters.completeness=value === 'success' ? 'complete' : value === 'partial' ? 'partial' : 'all'; });
       document.getElementById('clue-page-size')?.addEventListener('change',(event)=>{ui.cluePageSize=Number(event.target.value);ui.cluePage=1;renderApp();});
       document.getElementById('export-results')?.addEventListener('click',()=>createExportRecord(items));
       document.getElementById('export-records')?.addEventListener('click',showExportRecordsDrawer);
@@ -787,7 +1011,8 @@
       ${multiFilterField('classIds','班级',availableClasses,f.classIds)}
       ${multiFilterField('roomIds','教室',availableRooms,f.roomIds)}
       ${multiFilterField('subjects','学科',availableSubjects,f.subjects)}
-      ${multiFilterField('typeIds','指标',db.anomalyTypes.filter((item)=>categoryMatches(item.category,f.category)),f.typeIds)}
+      ${multiFilterField('classroomTypes','课堂类型',seed.classroomTypes || ['授课','随堂练习','全堂考试'],f.classroomTypes)}
+      ${multiFilterField('typeIds','指标',db.anomalyTypes.filter((item)=>categoryMatches(item.category,f.category) && analysisSceneMatches(item.id, f.analysisScene)),f.typeIds)}
     </div><div class="drawer-actions filter-drawer-actions"><button class="btn" id="reset-clue-filters">重置</button><button class="btn primary" id="apply-clue-filters">应用筛选</button></div>`;
     showDrawer('筛选分析结果', body);
     portal.querySelectorAll('.multi-filter-field').forEach((field) => {
@@ -800,10 +1025,12 @@
     portal.querySelector('#apply-clue-filters').addEventListener('click', () => {
       const next = { ...ui.clueFilters };
       portal.querySelectorAll('[data-multi-filter]').forEach((field) => { next[field.dataset.multiFilter]=Array.from(field.querySelectorAll('input[type="checkbox"]:checked')).map((item)=>item.value); });
+      if (JSON.stringify(selectedValues(next.typeIds)) !== JSON.stringify(selectedValues(ui.clueFilters.typeIds))) next.dashboardResultScope='';
+      if (JSON.stringify(selectedValues(next.classroomTypes)) !== JSON.stringify(selectedValues(ui.clueFilters.classroomTypes))) next.dashboardResultScope='';
       ui.clueFilters = next; ui.cluePage = 1; portal.innerHTML = ''; renderApp();
     });
     portal.querySelector('#reset-clue-filters').addEventListener('click', () => {
-      ui.clueFilters = { schoolIds: [], roomIds: [], teacherIds: [], classIds: [], subjects: [], category: 'all', typeIds: [], anomalyStatus: 'all', completeness: 'all', days: 30, rangeStart: '', rangeEnd: '', keyword: '' };
+      ui.clueFilters = { schoolIds: [], roomIds: [], teacherIds: [], classIds: [], subjects: [], classroomTypes: [], analysisScene: 'all', category: 'all', typeIds: [], anomalyStatus: 'all', analysisStatus: 'all', completeness: 'all', days: 30, rangeStart: '', rangeEnd: '', keyword: '' };
       ui.cluePage = 1; portal.innerHTML = ''; renderApp();
     });
   }
@@ -827,13 +1054,15 @@
 
   function clueRow(c) {
     const ss=session(c.sessionId); const state=resultState(c);
+    const classroomTypeLabel = c.classroomType === '授课' ? '授课' : '全堂练习/考试';
     return `<tr class="clickable" data-clue-row="${c.id}">
       <td class="class-time-cell" title="${fmtDate(ss.startAt)}"><span>${fmtDate(ss.startAt,false)}</span><small>${fmtDate(ss.startAt).slice(11)}</small></td>
       ${ui.role==='region'?`<td title="${escapeHtml(school(ss.schoolId).name)}">${escapeHtml(school(ss.schoolId).name)}</td>`:''}
       <td class="stacked-cell teacher-subject-cell" title="${escapeHtml(`${person(ss.teacherId)?.name||'—'} / ${ss.subject||'—'}`)}"><span>${escapeHtml(person(ss.teacherId)?.name||'—')}</span><small>${escapeHtml(ss.subject||'—')}</small></td>
       <td class="stacked-cell class-room-cell" title="${escapeHtml(`${klass(ss.classId)?.name||'—'} / ${room(ss.roomId)?.name||'—'}`)}"><span>${escapeHtml(klass(ss.classId)?.name||'—')}</span><small>${escapeHtml(room(ss.roomId)?.name||'—')}</small></td>
+      <td>${escapeHtml(classroomTypeLabel)}</td>
       <td>${tag([state.anomalyStatus==='issue'?'有异常':'无异常',state.anomalyStatus==='issue'?'red':'green'])}</td>
-      <td>${tag([state.completeness==='partial'?'部分分析异常':'分析完整',state.completeness==='partial'?'orange':'blue'])}</td>
+      <td>${tag([state.analysisStatus==='partial'?'部分成功':state.analysisStatus==='failed'?'全部失败':'分析成功',state.analysisStatus==='success'?'blue':'orange'])}</td>
       <td>${analysisResultMarkup(c)}</td>
       <td class="table-action-cell"><button class="text-link table-action-link" data-clue-open="${c.id}">查看结果</button></td>
     </tr>`;
@@ -845,46 +1074,126 @@
       const result = analysisResultData(c);
       return {
         课堂时间: fmtDate(ss.startAt), 学校: school(ss.schoolId)?.name || '—', 教师: person(ss.teacherId)?.name || '—', 班级: klass(ss.classId)?.name || '—',
-        教室: room(ss.roomId)?.name || '—', 学科: ss.subject || '—', 异常状态: result.labels.length ? '有异常' : '无异常',
-        分析完整性: result.failures.length ? '部分分析异常' : '分析完整',
+        教室: room(ss.roomId)?.name || '—', 学科: ss.subject || '—', 课堂类型: c.classroomType === '授课' ? '授课' : '全堂练习/考试', 异常状态: result.labels.length ? '有异常' : '无异常',
+        分析状态: result.failures.length ? '部分成功' : '分析成功',
         分析结果: [...result.labels, ...result.failures.map((item)=>`分析异常：${type(item.typeId)?.label||item.typeId}`)].join('\n') || '未发现异常'
       };
     });
   }
 
-  function createExportRecord(items) {
-    const now = new Date(seed.DEMO_NOW);
-    const expires = new Date(now); expires.setDate(expires.getDate() + 14);
-    const record = {
-      id: `export-${Date.now()}`, userId: currentUserId(), fileName: `${ui.role==='region'?'青川区':'AI巡课'}分析结果_${dateKey(now).replaceAll('-','')}.xls`,
-      createdAt: now.toISOString(), status: 'generating', expiresAt: '', snapshot: exportSnapshotRows(items)
-    };
-    db.exportRecords = [record, ...(db.exportRecords || [])];
-    saveDB();
-    toast('导出任务已创建，可在导出记录中查看');
-    setTimeout(() => {
-      const current = (db.exportRecords || []).find((item)=>item.id===record.id);
-      if (!current) return;
-      current.status='ready'; current.expiresAt=expires.toISOString(); saveDB();
+  function reconcileExportRecords(database, now = new Date()) {
+    const nowMs = new Date(now).getTime();
+    if (!Number.isFinite(nowMs)) return false;
+    let changed = false;
+    const records = Array.isArray(database.exportRecords) ? database.exportRecords : [];
+    database.exportRecords = records.filter((record) => {
+      if (!Array.isArray(record.snapshot) && record.status !== 'failed') {
+        record.status = 'failed';
+        record.expiresAt = '';
+        changed = true;
+      }
+      if (record.status === 'generating') {
+        const createdMs = Date.parse(record.createdAt);
+        const readyMs = record.readyAt ? Date.parse(record.readyAt) : createdMs + 1200;
+        if (!Number.isFinite(readyMs)) {
+          record.status = 'failed';
+          record.expiresAt = '';
+          changed = true;
+        } else {
+          if (!record.readyAt) { record.readyAt = new Date(readyMs).toISOString(); changed = true; }
+          if (nowMs >= readyMs) {
+            record.status = 'ready';
+            record.completedAt = new Date(readyMs).toISOString();
+            record.expiresAt = new Date(readyMs + 14 * 86400000).toISOString();
+            changed = true;
+          }
+        }
+      }
+      if (record.status === 'ready') {
+        const expiresMs = Date.parse(record.expiresAt);
+        const completedMs = record.completedAt ? Date.parse(record.completedAt) : Number.isFinite(expiresMs) ? expiresMs - 14 * 86400000 : Date.parse(record.createdAt);
+        if (!Number.isFinite(completedMs)) {
+          record.status = 'failed';
+          record.expiresAt = '';
+          changed = true;
+        } else {
+          const expectedExpiry = new Date(completedMs + 14 * 86400000).toISOString();
+          if (!record.completedAt || record.expiresAt !== expectedExpiry) {
+            record.completedAt = new Date(completedMs).toISOString();
+            record.expiresAt = expectedExpiry;
+            changed = true;
+          }
+          if (nowMs >= completedMs + 14 * 86400000) { changed = true; return false; }
+        }
+      }
+      return true;
+    });
+    return changed;
+  }
+
+  function scheduleExportProgress() {
+    if (scheduleExportProgress.timer) clearTimeout(scheduleExportProgress.timer);
+    scheduleExportProgress.timer = null;
+    const transitionTimes = (db.exportRecords || []).flatMap((record) => {
+      const at = record.status === 'generating' ? record.readyAt : record.status === 'ready' ? record.expiresAt : '';
+      const time = Date.parse(at);
+      return Number.isFinite(time) ? [time] : [];
+    });
+    if (!transitionTimes.length) return;
+    const delay = Math.min(2147483647, Math.max(0, Math.min(...transitionTimes) - Date.now()));
+    scheduleExportProgress.timer = setTimeout(() => {
+      const pendingIds = new Set((db.exportRecords || []).filter((record) => record.userId === currentUserId() && record.status === 'generating').map((record) => record.id));
+      if (!persistExportProgress()) { scheduleExportProgress.timer = null; return; }
+      const completed = (db.exportRecords || []).some((record) => pendingIds.has(record.id) && record.status === 'ready');
       if (portal.querySelector('.drawer-title')?.textContent === '导出记录') showExportRecordsDrawer();
-      toast('导出文件已生成');
-    }, 1200);
+      if (completed) toast('导出文件已生成');
+      scheduleExportProgress();
+    }, delay);
+  }
+
+  function persistExportProgress(now = new Date()) {
+    const previousRecords = clone(db.exportRecords || []);
+    if (!reconcileExportRecords(db, now)) return true;
+    if (saveDB() !== false) return true;
+    db.exportRecords = previousRecords;
+    return false;
+  }
+
+  function createExportRecord(items) {
+    const now = new Date();
+    const timeStamp = [now.getHours(), now.getMinutes(), now.getSeconds()].map((value) => String(value).padStart(2, '0')).join('');
+    const record = {
+      id: `export-${Date.now()}-${Math.random().toString(36).slice(2,8)}`, userId: currentUserId(), fileName: `${ui.role==='region'?'青川区':'AI巡课'}分析结果_${dateKey(now).replaceAll('-','')}_${timeStamp}_${String(now.getMilliseconds()).padStart(3,'0')}.xls`,
+      createdAt: now.toISOString(), readyAt: new Date(now.getTime() + 1200).toISOString(), completedAt: '',
+      status: 'generating', expiresAt: '', snapshot: exportSnapshotRows(items)
+    };
+    const previousRecords = clone(db.exportRecords || []);
+    db.exportRecords = [record, ...(db.exportRecords || [])];
+    reconcileExportRecords(db, now);
+    if (saveDB() === false) { db.exportRecords = previousRecords; return null; }
+    toast('导出任务已创建，可在导出记录中查看');
+    scheduleExportProgress();
+    return record;
   }
 
   function showExportRecordsDrawer() {
+    const progressSaved = persistExportProgress();
     const records = (db.exportRecords || []).filter((item)=>item.userId===currentUserId());
     const rows = records.map((item)=>`<tr><td title="${escapeHtml(item.fileName)}">${escapeHtml(item.fileName)}</td><td>${fmtDate(item.createdAt)}</td><td>${tag([item.status==='ready'?'可下载':item.status==='failed'?'失败':'生成中',item.status==='ready'?'green':item.status==='failed'?'red':'blue'])}</td><td>${item.expiresAt?fmtDate(item.expiresAt):'—'}</td><td>${item.status==='ready'?`<button class="text-link" data-export-download="${item.id}">下载</button>`:'—'}</td></tr>`).join('');
     const body = `<div class="read-only-banner">仅展示本人发起的任务；文件保留 14 天，到期后从列表删除。</div>${rows?`<div class="table-wrap export-record-table"><table><thead><tr><th>文件名</th><th>发起时间</th><th>状态</th><th>过期时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<div class="empty-state"><div>暂无导出记录</div></div>'}`;
     showDrawer('导出记录', body);
     portal.querySelectorAll('[data-export-download]').forEach((el)=>el.addEventListener('click',()=>downloadExportRecord(el.dataset.exportDownload)));
+    if (progressSaved) scheduleExportProgress();
+    else if (scheduleExportProgress.timer) { clearTimeout(scheduleExportProgress.timer); scheduleExportProgress.timer = null; }
   }
 
   function downloadExportRecord(id) {
+    if (!persistExportProgress()) return;
     const record = (db.exportRecords || []).find((item)=>item.id===id && item.userId===currentUserId() && item.status==='ready');
     if (!record) { toast('当前文件不可下载','warning'); return; }
-    const scopedItems = ui.role==='school' ? db.clues.filter((item)=>session(item.sessionId)?.schoolId===ui.schoolId) : db.clues;
-    const rows = record.snapshot?.length ? record.snapshot : exportSnapshotRows(scopedItems);
-    const columns = ['课堂时间','学校','教师','班级','教室','学科','异常状态','分析完整性','分析结果'];
+    if (!Array.isArray(record.snapshot)) { toast('当前文件不可下载','warning'); return; }
+    const rows = record.snapshot;
+    const columns = ['课堂时间','学校','教师','班级','教室','学科','课堂类型','异常状态','分析状态','分析结果'];
     const html = `<html><head><meta charset="utf-8"></head><body><table><thead><tr>${columns.map((key)=>`<th>${key}</th>`).join('')}</tr></thead><tbody>${rows.map((row)=>`<tr>${columns.map((key)=>`<td>${escapeHtml(row[key]).replaceAll('\n','<br>')}</td>`).join('')}</tr>`).join('')}</tbody></table></body></html>`;
     const url = URL.createObjectURL(new Blob(['\ufeff',html],{type:'application/vnd.ms-excel;charset=utf-8'}));
     const link = document.createElement('a'); link.href=url; link.download=record.fileName; link.click(); setTimeout(()=>URL.revokeObjectURL(url),0);
@@ -893,9 +1202,13 @@
   function getClueDraft(id) {
     const source = clue(id);
     if (!source) return null;
+    if (ui.role === 'region') return clone(source);
     if (!ui.clueDrafts[id]) {
       ui.clueDrafts[id] = clone(source);
       ui.clueDrafts[id]._baseRevision = source.revision;
+      ui.clueDrafts[id]._baseAnomalies = resultEditFields(source.anomalies);
+      ui.clueDrafts[id]._editReason = '';
+      ui.clueDrafts[id]._timeInputs = {};
     }
     return ui.clueDrafts[id];
   }
@@ -995,13 +1308,13 @@
       const isTeacher = groupId === 'teacher';
       const state = groupAnomalies.length ? `${groupAnomalies.length} 项需关注` : unavailableTypes.length ? `${unavailableTypes.length} 项分析异常` : '未发现异常';
       const issueList = groupAnomalies.length
-        ? `<div class="portrait-issue-list">${groupAnomalies.map((item) => `<button class="portrait-issue" data-seek-lesson="${draft.anomalies.indexOf(item)}"><span>${escapeHtml(type(item.typeId)?.label || '异常项')}</span><strong>${fmtClock(item.occurredSecond)}</strong></button>`).join('')}</div>`
+        ? `<div class="portrait-issue-list">${groupAnomalies.map((item) => `<button class="portrait-issue" data-seek-lesson="${draft.anomalies.indexOf(item)}" ${canReplayLesson(ss,item.occurredSecond)?'':'disabled'}><span>${escapeHtml(type(item.typeId)?.label || '异常项')}</span><strong>${lessonClock(ss,item.occurredSecond)}</strong></button>`).join('')}</div>`
         : '';
       const statusCopy = `<div class="portrait-normal-copy">${isTeacher ? `已配置 ${groupTypes.length} 项教师行为指标，其中 ${normalCount} 项表现正常` : `已配置 ${groupTypes.length} 项学生行为指标，其中 ${normalCount} 项表现正常`}${unavailableTypes.length ? `，${unavailableTypes.length} 项分析异常` : ''}</div>`;
       const indicatorSummary = isTeacher
         ? `<div class="portrait-indicator-line"><span>正常指标</span><strong>${normalCount} 项</strong><small>${normalTypes.slice(0, 3).map((item) => escapeHtml(item.label)).join('、') || '—'}</small></div>`
         : insight.statusByType.student_participation?.state === 'normal'
-          ? `<div class="portrait-participation"><div><span>学生参与度</span><strong>正常 · ${insight.participation} 分</strong><small>课堂整体保持活跃</small></div><button data-detail-action="participation" aria-label="查看学生参与度变化">${participationTrendChart(insight.participationValues)}<span>查看趋势 ›</span></button></div>`
+          ? '<div class="portrait-indicator-line"><span>学生参与度</span><strong>正常</strong></div>'
           : '';
       const stateClass = groupAnomalies.length ? 'has-issue' : unavailableTypes.length ? 'is-unavailable' : 'is-normal';
       return `<article class="portrait-domain ${stateClass}"><div class="portrait-domain-head"><div><span>${escapeHtml(group.label)}</span><strong>${state}</strong></div><button class="text-link" data-detail-action="behavior-insight" data-behavior-group="${groupId}">${groupAnomalies.length ? '查看异常' : '查看分析'}</button></div>${issueList}${statusCopy}${indicatorSummary}</article>`;
@@ -1014,18 +1327,18 @@
 
   function lessonEventTimeline(draft, ss, insight) {
     if (!insight.visible.length) return '';
+    const { windowStart, windowEnd, classEnd } = lessonSceneBounds(ss);
+    const span = Math.max(1, windowEnd - windowStart);
     const markers = insight.visible.map((item) => {
       const index = draft.anomalies.indexOf(item);
-      const left = Math.max(2, Math.min(98, (item.occurredSecond / Math.max(1, ss.duration * 60)) * 100));
+      const left = Math.max(0, Math.min(100, ((item.occurredSecond - windowStart) / span) * 100));
       const scene = anomalyScene(item.typeId);
-      return `<button class="portrait-event-marker${scene === '课间' ? ' is-break' : ''}" style="left:${left}%" data-seek-lesson="${index}" aria-label="回看${escapeHtml(type(item.typeId)?.label || '异常项')} ${fmtClock(item.occurredSecond)}，发生于${scene}"><i></i><span>${fmtClock(item.occurredSecond)} · ${scene} · ${escapeHtml(type(item.typeId)?.label || '异常项')}</span></button>`;
+      return `<button class="portrait-event-marker${scene === '课间' ? ' is-break' : ''}" style="left:${left}%" data-seek-lesson="${index}" ${canReplayLesson(ss,item.occurredSecond)?'':'disabled'} aria-label="回看${escapeHtml(type(item.typeId)?.label || '异常项')} ${lessonClock(ss,item.occurredSecond)}，发生于${scene}"><i></i><span>${lessonClock(ss,item.occurredSecond)} · ${scene} · ${escapeHtml(type(item.typeId)?.label || '异常项')}</span></button>`;
     }).join('');
-    const durationSeconds = Math.max(1, ss.duration * 60);
-    const breakSeconds = Math.min(600, Math.floor(durationSeconds / 3));
-    const classEndSeconds = Math.max(breakSeconds, durationSeconds - breakSeconds);
-    const breakPercent = (breakSeconds / durationSeconds) * 100;
-    const classPercent = ((classEndSeconds - breakSeconds) / durationSeconds) * 100;
-    return `<div class="portrait-event-timeline video-event-timeline" aria-label="异常时间定位"><div class="portrait-timeline-labels" style="grid-template-columns:${breakPercent}% ${classPercent}% ${breakPercent}%" aria-hidden="true"><span>课间</span><span>课堂</span><span>课间</span></div><div class="portrait-timeline-track"><span>00:00</span><div class="portrait-timeline-line"><span class="portrait-timeline-segment is-break" style="left:0;width:${breakPercent}%"></span><span class="portrait-timeline-segment is-class" style="left:${breakPercent}%;width:${classPercent}%"></span><span class="portrait-timeline-segment is-break" style="left:${breakPercent + classPercent}%;width:${breakPercent}%"></span>${markers}<b class="portrait-timeline-tick is-first" style="left:${breakPercent}%">${fmtClock(breakSeconds)}</b><b class="portrait-timeline-tick is-last" style="left:${breakPercent + classPercent}%">${fmtClock(classEndSeconds)}</b></div><span>${fmtClock(durationSeconds)}</span></div></div>`;
+    const prePercent = -windowStart / span * 100;
+    const classPercent = classEnd / span * 100;
+    const postPercent = (windowEnd - classEnd) / span * 100;
+    return `<div class="portrait-event-timeline video-event-timeline" aria-label="异常时间定位"><div class="portrait-timeline-labels" style="grid-template-columns:${prePercent}% ${classPercent}% ${postPercent}%" aria-hidden="true"><span>课前</span><span>课表课堂</span><span>课后</span></div><div class="portrait-timeline-track"><span>${lessonClock(ss,windowStart)}</span><div class="portrait-timeline-line"><span class="portrait-timeline-segment is-break" style="left:0;width:${prePercent}%"></span><span class="portrait-timeline-segment is-class" style="left:${prePercent}%;width:${classPercent}%"></span><span class="portrait-timeline-segment is-break" style="left:${prePercent + classPercent}%;width:${postPercent}%"></span>${markers}<b class="portrait-timeline-tick is-first" style="left:${prePercent}%">${lessonClock(ss,0)}</b><b class="portrait-timeline-tick is-last" style="left:${prePercent + classPercent}%">${lessonClock(ss,classEnd)}</b></div><span>${lessonClock(ss,windowEnd)}</span></div></div>`;
   }
 
   function analysisCategorySummary(draft, schoolId) {
@@ -1072,10 +1385,9 @@
   function clueDetailPage(id) {
     const source = clue(id);
     if (!source) return notFoundPage('未找到该分析结果');
-    const draft = getClueDraft(id);
+    const draft = source;
     const ss = session(source.sessionId);
     if (ui.role === 'school' && ss.schoolId !== ui.schoolId) return noPermissionPage();
-    const videoDeleted = ss.videoDeleted;
     const visibleAnomalies = draft.anomalies.filter((a)=>!a.deleted);
     const requestedIndex = Math.min(ui.activeAnomaly[id] || 0, Math.max(0, draft.anomalies.length - 1));
     let activeIndex = requestedIndex;
@@ -1088,37 +1400,24 @@
     const insight = lessonInsightData(source, draft, ss);
     const state = resultState(source, draft.anomalies);
     const cameraSources = [
-      { id:'teacher', label:'教师全景', src:'./assets/videos/classroom-teacher.mp4' },
-      { id:'students', label:'学生全景', src:'./assets/videos/classroom-students.mp4' },
-      { id:'computer', label:'电脑画面', src:'./assets/videos/teaching-screen.mp4' }
+      { id:'teacher', label:'教师全景', src:'./assets/videos/classroom-teacher-timeline.mp4' },
+      { id:'students', label:'学生全景', src:'./assets/videos/classroom-students-timeline.mp4' },
+      { id:'computer', label:'电脑画面', src:'./assets/videos/teaching-screen-timeline.mp4' }
     ];
-    const playbackSecond = ui.detailPlayback[id] == null ? (anomaly?.occurredSecond || 0) : ui.detailPlayback[id];
-    const primaryCamera = cameraSources.find((item)=>item.id===(ui.playerPrimary[id]||'teacher')) || cameraSources[0];
-    const secondaryCameras = cameraSources.filter((item)=>item.id!==primaryCamera.id);
+    const media = ui.mediaState[id] ||= { second: anomaly?.occurredSecond || 0, primary: 'teacher', playing: false, muted: true, volume: 0.3 };
+    if (ui.detailPlayback[id] != null) { media.second = ui.detailPlayback[id]; media.playing = true; delete ui.detailPlayback[id]; }
+    const bounds = lessonSceneBounds(ss);
+    media.second = Math.max(bounds.windowStart, Math.min(bounds.windowEnd, media.second));
+    const playbackSecond = media.second;
     const scopeLine = ui.role==='region' ? `${escapeHtml(school(ss.schoolId).name)} · ` : '';
-    const activeEvidence = anomaly?.evidence?.[0];
-    const evidenceCameraIds = { 1:'teacher', 2:'students', 3:'computer' };
-    const markerOnPrimary = Boolean(activeEvidence && evidenceCameraIds[activeEvidence.camera] === primaryCamera.id);
-    const activeEvidenceMeta = anomaly ? anomalyEvidenceMeta(anomaly) : null;
-    const videoState = videoDeleted
-      ? '<span class="video-result-status incomplete">视频已删除</span><span class="video-result-copy">无法回看，分析结果继续保留</span>'
-      : anomaly
-        ? `<span class="video-result-status issue">需关注</span><span class="video-result-copy">当前定位：${escapeHtml(type(anomaly.typeId)?.label || '异常项')} · ${escapeHtml(activeEvidenceMeta.range)}${markerOnPrimary ? ' · 已在当前画面标记证据' : ' · 可切换至证据画面查看'}</span>`
-        : state.completeness === 'partial'
-          ? `<span class="video-result-status incomplete">部分分析异常</span><span class="video-result-copy">当前未发现异常，仍有 ${state.unavailableCount} 项指标分析异常</span>`
-          : '<span class="video-result-status normal">无异常</span><span class="video-result-copy">分析完整，当前可回看整节课</span>';
-    const playerMarkup = videoDeleted
-      ? '<div class="video-deleted"><div style="font-size:34px">⊘</div><div>视频已删除，无法播放</div><span class="muted">分析结果继续保留</span></div>'
-      : `<div class="classroom-multi-grid"><div class="video-pane primary-pane"><video class="evidence-video" src="${primaryCamera.src}" muted loop playsinline autoplay preload="metadata"></video><span class="pane-label">${primaryCamera.label}</span>${markerOnPrimary ? '<div class="video-marker" aria-label="当前异常项证据标记"></div>' : ''}</div><div class="secondary-camera-stack">${secondaryCameras.map((camera)=>`<button class="video-pane secondary-pane" data-player-primary="${camera.id}" aria-label="切换${camera.label}为主画面" title="切换为主画面"><video class="evidence-video" src="${camera.src}" muted loop playsinline autoplay preload="metadata"></video><span class="pane-label">${camera.label}</span></button>`).join('')}</div></div>`;
-    const playerOverlay = videoDeleted ? '' : `<div class="video-time">${fmtClock(playbackSecond)} / ${fmtClock(ss.duration*60)}</div><div class="video-overlay"></div>`;
+    const playerMarkup = `<div class="classroom-multi-grid synchronized-grid">${cameraSources.map((camera, index) => `<div class="video-pane ${index === 0 ? 'primary-pane' : ''} ${cameraAvailable(ss,camera.id,playbackSecond)?'':'is-unavailable'}" data-camera-pane="${camera.id}">${!ss.videoDeleted && ss.videoAvailability?.[camera.id] !== false ? `<video class="evidence-video" data-camera="${camera.id}" src="${camera.src}" muted playsinline preload="auto"></video>` : ''}<div class="camera-unavailable"><strong>该画面不可用</strong><span>${ss.videoDeleted?'视频已删除，文字结果继续保留':'当前时段无可用画面'}</span></div><button class="pane-label camera-switch" data-player-primary="${camera.id}" aria-label="切换${camera.label}为主画面">${camera.label}</button></div>`).join('')}</div>`;
     const readOnly = ui.role === 'region';
     const html = `<section class="page-body analysis-result-page">
-      <div class="analysis-detail-heading"><div class="detail-top"><button class="back-link" id="back-clues">← 返回分析结果</button><span class="detail-separator">/</span><strong>${fmtDate(ss.startAt)} · ${escapeHtml(ss.subject)}</strong>${readOnly ? '<span class="tag blue">区域只读</span>' : ''}</div><div class="analysis-detail-actions"><button class="btn ${readOnly ? '' : 'primary'}" data-detail-action="management">${readOnly ? '查看分析结果' : '修正分析结果'}${visibleAnomalies.length ? `（${visibleAnomalies.length}）` : ''}</button></div></div>
+      <div class="analysis-detail-heading"><div class="detail-top"><button class="back-link" id="back-clues">← 返回分析结果</button><span class="detail-separator">/</span><strong>${fmtDate(ss.startAt,false)} ${lessonClock(ss,0)}–${lessonClock(ss,ss.duration*60)} · ${escapeHtml(ss.subject)}</strong>${readOnly ? '<span class="tag blue">区域只读</span>' : ''}</div><div class="analysis-detail-actions"><button class="btn" data-detail-action="remote-shout">远程喊话</button><button class="btn" data-detail-action="invite-review">邀请点评</button><button class="btn" data-detail-action="text-review">文字点评</button><button class="btn" data-detail-action="rubric-review">评课表</button><button class="btn ${readOnly ? '' : 'primary'}" data-detail-action="management">${readOnly ? '查看分析结果' : '修正分析结果'}${visibleAnomalies.length ? `（${visibleAnomalies.length}）` : ''}</button></div></div>
       <div class="page-header result-detail-header"><div><h1 class="page-title">课堂分析结果</h1><div class="page-subtitle">${scopeLine}${escapeHtml(room(ss.roomId).name)} · ${escapeHtml(klass(ss.classId).name)} · ${escapeHtml(person(ss.teacherId).name)}</div></div></div>
-      <div class="result-state-strip"><div class="result-state-tags">${resultStatusTags(source,draft.anomalies)}</div><div class="result-state-summary"><span>当前有效异常 <strong>${state.issueCount}</strong> 项</span><span>分析异常指标 <strong>${state.unavailableCount}</strong> 项</span></div></div>
-      <div class="card video-panel analysis-video-panel"><div class="video-stage classroom-multi-stage">${playerMarkup}${playerOverlay}</div>
-        <div class="video-controlbar">${videoDeleted?videoState:`<button class="video-control" id="toggle-video" aria-label="播放或暂停视频" title="播放或暂停">Ⅱ</button><span class="video-current-time">${fmtClock(playbackSecond)} / ${fmtClock(ss.duration*60)}</span>${videoState}`}</div>
-        ${videoDeleted ? '' : lessonEventTimeline(draft, ss, insight)}
+      <div class="card video-panel analysis-video-panel"><div class="video-stage classroom-multi-stage">${playerMarkup}<div class="video-time" data-player-time>${lessonClock(ss,playbackSecond)}</div></div>
+        <div class="video-controlbar global-video-controlbar"><button class="video-control" data-player-toggle>播放</button><span class="video-current-time" data-player-time>${lessonClock(ss,playbackSecond)}</span><label class="player-progress-label"><span class="sr-only">按课堂时间定位</span><input data-player-progress aria-label="按课堂时间定位" type="range" min="${bounds.windowStart}" max="${bounds.windowEnd}" step="1" value="${playbackSecond}"></label><button class="video-control" data-player-sound>开启声音</button><label class="player-volume-label"><span class="sr-only">音量</span><input data-player-volume aria-label="音量" type="range" min="0" max="1" step="0.1" value="${media.volume}"></label><button class="video-control" data-player-fullscreen>全屏</button></div>
+        ${lessonEventTimeline(draft, ss, insight)}
       </div>
       ${behaviorPortrait(source, draft, ss)}
     </section>`;
@@ -1126,34 +1425,47 @@
   }
 
   function anomalyForm(draft, a, index, ss, availablePeople, readOnly) {
-    const isTeacher = a.category === 'teacher';
+    const original = draft._baseAnomalies?.find((item) => item.id === a.id) || a;
+    const isTeacher = categoryGroupId(original.category || type(original.typeId)?.category) === 'teacher';
     const editorKey=`${draft.id}:${a.id}`;
-    const isEditing=!readOnly&&(a.source==='manual'||Boolean(ui.anomalyEditor[editorKey]));
+    const isEditing=!readOnly&&Boolean(ui.anomalyEditor[editorKey]);
     const snapshot = task(draft.taskId)?.ruleSnapshot?.enabledTypes ? task(draft.taskId).ruleSnapshot : db.rules[ss.schoolId];
+    const editableTypes = db.anomalyTypes.filter((item) => categoryGroupId(item.category) === (isTeacher ? 'teacher' : 'student') && snapshot?.enabledTypes?.[item.id] === true);
+    const shownTime = draft._timeInputs?.[a.id] ?? lessonClock(ss, a.occurredSecond);
+    const fieldError = draft._validationError?.id === a.id ? draft._validationError.message : '';
     const editFields=`<div class="form-grid anomaly-edit-fields">
-      <div class="field wide"><label>异常类型 *</label><select class="control anomaly-input" data-field="typeId">${db.anomalyTypes.filter((t)=>t.category===a.category&&snapshot?.enabledTypes?.[t.id]!==false).map((t)=>option(t.id,t.label,a.typeId)).join('')}</select></div>
-      <div class="field"><label>发生时间 *</label><input class="control anomaly-input" data-field="occurredSecond" type="number" min="0" max="${ss.duration*60}" value="${a.occurredSecond}" /></div>
-      <div class="field"><label>问题对象</label><input class="control" value="${escapeHtml(isTeacher ? person(ss.teacherId)?.name : klass(ss.classId)?.name)}" disabled /></div>
+      <div class="field wide"><label for="anomaly-type-${index}">异常指标 *</label><select id="anomaly-type-${index}" class="control anomaly-input" data-field="typeId">${editableTypes.map((t)=>option(t.id,t.label,a.typeId)).join('')}</select></div>
+      <div class="field"><label for="anomaly-time-${index}">发生时间 *</label><input id="anomaly-time-${index}" class="control anomaly-input" data-field="occurredSecond" type="text" inputmode="numeric" placeholder="HH:mm:ss" value="${escapeHtml(shownTime)}" ${fieldError ? 'aria-invalid="true" aria-describedby="anomaly-field-error"' : ''}/><small>请输入精确到秒的实际时钟时间</small></div>
+      <div class="field"><label for="anomaly-object-${index}">问题对象</label><input id="anomaly-object-${index}" class="control" value="${escapeHtml(isTeacher ? person(ss.teacherId)?.name : klass(ss.classId)?.name)}" disabled /></div>
+      ${fieldError ? `<p id="anomaly-field-error" class="error-text" role="alert">${escapeHtml(fieldError)}</p>` : ''}
     </div>`;
-    const evidenceMeta = anomalyEvidenceMeta(a);
     const anomalyType = type(a.typeId) || {};
-    const readOnlyDetail = `<div class="anomaly-reading-detail"><div class="anomaly-reading-lead">${escapeHtml(anomalyRuleLabel(a, snapshot))}</div><dl class="anomaly-reading-grid"><dt>异常指标</dt><dd>${escapeHtml(anomalyType.label || '异常项')}</dd><dt>问题对象</dt><dd>${escapeHtml(anomalyObjectLabel(a))}</dd><dt>发生时间</dt><dd><button class="evidence-time-link" data-seek-evidence="${index}">${fmtClock(a.occurredSecond)}</button></dd><dt>视频回看</dt><dd>${escapeHtml(evidenceMeta.camera)} · ${escapeHtml(evidenceMeta.range)}</dd></dl></div>`;
+    const corrected = a.corrected || original.typeId !== a.typeId || original.occurredSecond !== a.occurredSecond;
+    const canReplay = canReplayLesson(ss, a.occurredSecond);
+    const videoButton = `<button class="evidence-time-link" data-seek-evidence="${index}" ${canReplay ? '' : 'disabled title="该时间的视频不可用"'}>${lessonClock(ss, a.occurredSecond)}${canReplay ? ' 回看' : ' · 视频不可用'}</button>`;
+    const evidence = a.evidence?.[0];
+    const aiDetails = corrected ? '' : `<div class="anomaly-reading-lead">${escapeHtml(anomalyRuleLabel(a, snapshot))}</div>${evidence ? `<p class="muted">证据时间：${lessonClock(ss, evidence.start)}–${lessonClock(ss, evidence.end)}</p>` : ''}`;
+    const readOnlyDetail = `<div class="anomaly-reading-detail">${aiDetails}<dl class="anomaly-reading-grid"><dt>异常指标</dt><dd>${escapeHtml(anomalyType.label || '异常项')}</dd><dt>问题对象</dt><dd>${escapeHtml(isTeacher ? person(ss.teacherId)?.name : klass(ss.classId)?.name)}</dd><dt>发生时间</dt><dd>${lessonClock(ss, a.occurredSecond)}</dd><dt>视频回看</dt><dd>${videoButton}</dd></dl></div>`;
     return `<div class="anomaly-form" data-anomaly-form="${index}">
-      <div class="source-line"><div>${tag(['分析异常','blue'])}</div>${readOnly?'':`<button class="text-link danger-text" id="delete-anomaly">删除异常项</button>${isEditing?'':'<button class="text-link" id="edit-anomaly">修改异常</button>'}`}</div>
+      <div class="source-line"><div>${tag(['业务异常','orange'])}</div>${readOnly?'':`<button class="text-link danger-text" id="delete-anomaly">删除异常项</button>${isEditing?'':'<button class="text-link" id="edit-anomaly">修改异常</button>'}`}</div>
       ${isEditing?editFields:readOnlyDetail}
     </div>`;
   }
 
   function bindClueDetail(source, draft, ss, anomaly, activeIndex) {
     document.getElementById('back-clues').addEventListener('click', () => navigate('clues'));
-    document.querySelectorAll('[data-player-primary]').forEach((el)=>el.addEventListener('click',()=>{ui.playerPrimary[source.id]=el.dataset.playerPrimary;renderApp();}));
-    const videos=Array.from(document.querySelectorAll('.evidence-video')); const toggle=document.getElementById('toggle-video');
-    if(toggle&&videos.length)toggle.addEventListener('click',()=>{const shouldPlay=videos.some((video)=>video.paused);videos.forEach((video)=>{if(shouldPlay)video.play().catch(()=>{});else video.pause();});toggle.textContent=shouldPlay?'Ⅱ':'▶';});
+    document.querySelector('[data-detail-action="remote-shout"]')?.addEventListener('click', () => showRemoteShoutDrawer(source, ss, ui.role === 'region'));
+    document.querySelector('[data-detail-action="invite-review"]')?.addEventListener('click', () => showInviteReviewDrawer(source, ss, ui.role === 'region'));
+    document.querySelector('[data-detail-action="text-review"]')?.addEventListener('click', () => showTextReviewDrawer(source, ss, ui.role === 'region'));
+    document.querySelector('[data-detail-action="rubric-review"]')?.addEventListener('click', () => showRubricReviewDrawer(source, ss, ui.role === 'region'));
+    window.AIPCMedia.attach({ root: document.querySelector('.analysis-video-panel'), state: ui.mediaState[source.id], bounds: lessonSceneBounds(ss), clock: second => lessonClock(ss,second), available: (camera,second) => cameraAvailable(ss,camera,second), onFailure: camera => { (ui.mediaFailures[ss.id] ||= {})[camera] = true; } });
     document.querySelectorAll('[data-seek-lesson]').forEach((el)=>el.addEventListener('click',()=>{const index=Number(el.dataset.seekLesson);ui.activeAnomaly[source.id]=index;ui.detailPlayback[source.id]=draft.anomalies[index]?.occurredSecond||0;renderApp();}));
-    if(ui.analysisDrawer[source.id]) showAnalysisDrawer(source,draft,ss,ui.role==='region');
+    if(ui.analysisDrawer[source.id]) showAnalysisDrawer(source,getClueDraft(source.id),ss,ui.role==='region');
   }
 
   function showAnalysisDrawer(source, draft, ss, readOnly) {
+    draft = readOnly ? clone(clue(source.id)) : getClueDraft(source.id);
+    ui.analysisDrawer[source.id] = true;
     const visibleAnomalies = draft.anomalies.filter((a)=>!a.deleted);
     const requestedIndex = Math.min(ui.activeAnomaly[source.id] || 0, Math.max(0, draft.anomalies.length - 1));
     let activeIndex = requestedIndex;
@@ -1176,51 +1488,59 @@
       if (!groupAnomalies.length) return `<div class="finding-category empty">${header}</div>`;
       const scenes = `<div class="finding-scene">${groupAnomalies.map((a)=>{
           const index=draft.anomalies.indexOf(a);
-          return `<button class="finding-item ${index===activeIndex?'active':''}" data-anomaly-tab="${index}"><span class="finding-status ${a.source==='manual'?'manual':'ai'}"></span><span class="finding-main"><strong>${escapeHtml(type(a.typeId)?.label||'异常项')}</strong><small>${fmtClock(a.occurredSecond)} · ${a.source==='manual'?'人工新增':'分析结果'}</small></span></button>`;
+          return `<button class="finding-item ${index===activeIndex?'active':''}" data-anomaly-tab="${index}"><span class="finding-status ai"></span><span class="finding-main"><strong>${escapeHtml(type(a.typeId)?.label||'异常项')}</strong><small>${lessonClock(ss,a.occurredSecond)} · 分析结果</small></span></button>`;
         }).join('')}</div>`;
       return `<section class="finding-category">${header}${scenes}</section>`;
     }).join('');
     const emptyCopy = `<div class="empty-state analysis-drawer-empty"><div>本节课未发现异常</div>${readOnly?'<span class="muted">当前为区域只读视图</span>':''}</div>`;
-    const batchActions = readOnly ? '' : '<div class="field" style="margin-top:16px"><label for="batch-edit-reason">修改原因（选填，最多 200 字）</label><textarea id="batch-edit-reason" class="control" maxlength="200" rows="3" placeholder="整次保存共用一个原因"></textarea></div><div class="form-actions"><button class="btn primary" id="save-all-result-changes">统一保存修改</button></div>';
+    const batchActions = readOnly ? '' : `<div class="field" style="margin-top:16px"><label for="batch-edit-reason">修改原因（选填，最多 200 字）</label><textarea id="batch-edit-reason" class="control" maxlength="200" rows="3" placeholder="整次保存共用一个原因">${escapeHtml(draft._editReason || '')}</textarea></div><div class="form-actions"><button class="btn primary" id="save-all-result-changes">保存修改</button></div>`;
     const body = `${readOnly ? '<div class="read-only-banner">区域管理员只可查看，不可修改或删除异常项。</div>' : '<div class="read-only-banner">可连续修改多条异常后统一确认；删除异常项会立即二次确认。</div>'}<div class="analysis-drawer-toolbar"><span class="muted">本节课共 ${visibleAnomalies.length} 项异常 · 正常 ${insight.normalMetrics} 项${insight.unavailableMetrics?` · 分析异常 ${insight.unavailableMetrics} 项`:''}</span></div><div class="finding-list analysis-drawer-list">${list}</div>${anomaly ? anomalyForm(draft, anomaly, activeIndex, ss, [], readOnly) : emptyCopy}${batchActions}`;
     showDrawer(readOnly ? '查看分析结果' : '修正分析结果', body);
-    portal.querySelector('[data-drawer-close]').addEventListener('click',()=>{ui.analysisDrawer[source.id]=false;});
-    portal.querySelector('.drawer-mask').addEventListener('click',(event)=>{if(event.target.classList.contains('drawer-mask'))ui.analysisDrawer[source.id]=false;});
     enhanceSelects();
     bindAnalysisDrawer(source,draft,ss,anomaly,activeIndex,readOnly);
   }
 
   function bindAnalysisDrawer(source, draft, ss, anomaly, activeIndex, readOnly) {
-    portal.querySelectorAll('[data-anomaly-tab]').forEach((el)=>el.addEventListener('click',()=>{const target=Number(el.dataset.anomalyTab);ui.activeAnomaly[source.id]=target;ui.detailPlayback[source.id]=draft.anomalies[target]?.occurredSecond||0;renderApp();}));
-    if (readOnly) {
-      portal.querySelectorAll('[data-seek-evidence]').forEach((el)=>el.addEventListener('click',()=>{const targetIndex=Number(el.dataset.seekEvidence);ui.activeAnomaly[source.id]=targetIndex;ui.detailPlayback[source.id]=draft.anomalies[targetIndex]?.occurredSecond||0;ui.analysisDrawer[source.id]=false;renderApp();}));
-      return;
-    }
+    const refreshDrawer = () => showAnalysisDrawer(source, draft, ss, readOnly);
+    portal.querySelectorAll('[data-anomaly-tab]').forEach((el)=>el.addEventListener('click',()=>{ui.activeAnomaly[source.id]=Number(el.dataset.anomalyTab);refreshDrawer();}));
+    portal.querySelectorAll('[data-seek-evidence]').forEach((el)=>el.addEventListener('click',()=>{
+      const targetIndex=Number(el.dataset.seekEvidence);
+      const target=draft.anomalies[targetIndex];
+      if (!target || !canReplayLesson(ss,target.occurredSecond)) return;
+      requestLeave(()=>{ui.activeAnomaly[source.id]=targetIndex;ui.detailPlayback[source.id]=target.occurredSecond;ui.analysisDrawer[source.id]=false;renderApp();});
+    }));
+    if (readOnly) return;
+    document.getElementById('batch-edit-reason')?.addEventListener('input',(event)=>{draft._editReason=event.target.value;});
     document.getElementById('save-all-result-changes')?.addEventListener('click',()=>{
-      const invalid=draft.anomalies.find((item)=>!item.deleted&&!occurrenceMatchesScene(item.typeId,item.occurredSecond,ss));
-      if(invalid){toast(`${type(invalid.typeId)?.label||'当前指标'}的发生时间不在适用时段内`,'error');return;}
-      const reason=(document.getElementById('batch-edit-reason')?.value||'').trim();
-      saveAnalysisResult(source,draft,null,reason||'已统一保存异常修改');
+      draft._editReason=document.getElementById('batch-edit-reason')?.value||'';
+      saveAnalysisResult(source,draft,null,draft._editReason);
     });
     if(anomaly){
-      portal.querySelectorAll('[data-seek-evidence]').forEach((el)=>el.addEventListener('click',()=>{const targetIndex=Number(el.dataset.seekEvidence);ui.activeAnomaly[source.id]=targetIndex;ui.detailPlayback[source.id]=draft.anomalies[targetIndex]?.occurredSecond||0;ui.analysisDrawer[source.id]=false;renderApp();}));
-      document.querySelectorAll('.anomaly-input').forEach((el)=>el.addEventListener('change',()=>{
-        let value=el.type==='number'?Number(el.value):el.value;
-        anomaly[el.dataset.field]=value;
-        if(el.dataset.field==='typeId'){
-          const selected=type(value); anomaly.category=selected.category;
-          if(!anomaly.severity)anomaly.severity=selected.defaultSeverity;
-        }
-        renderApp();
-      }));
+      document.querySelectorAll('.anomaly-input').forEach((el)=>{
+        const capture=()=>{
+          if(el.dataset.field==='occurredSecond'){
+            draft._timeInputs[anomaly.id]=el.value;
+            anomaly.occurredSecond=clockToLessonSecond(ss,el.value);
+          } else {
+            anomaly.typeId=el.value;
+            anomaly.category=type(el.value)?.category;
+          }
+          delete draft._validationError;
+          portal.querySelector('#anomaly-field-error')?.remove();
+          portal.querySelector('[aria-invalid="true"]')?.removeAttribute('aria-invalid');
+          const activeTitle = portal.querySelector('.finding-item.active strong');
+          const activeTime = portal.querySelector('.finding-item.active small');
+          if (activeTitle) activeTitle.textContent = type(anomaly.typeId)?.label || '异常项';
+          if (activeTime) activeTime.textContent = `${Number.isFinite(anomaly.occurredSecond) ? lessonClock(ss, anomaly.occurredSecond) : '时间待校验'} · 分析结果`;
+        };
+        if(el.dataset.field==='occurredSecond')el.addEventListener('input',capture);
+        el.addEventListener('change',capture);
+      });
       const editBtn=document.getElementById('edit-anomaly');
-      if(editBtn)editBtn.addEventListener('click',()=>{ui.anomalyEditor[`${draft.id}:${anomaly.id}`]=true;renderApp();});
+      if(editBtn)editBtn.addEventListener('click',()=>{ui.anomalyEditor[`${draft.id}:${anomaly.id}`]=true;refreshDrawer();});
       const deleteBtn=document.getElementById('delete-anomaly');
       if(deleteBtn)deleteBtn.addEventListener('click',()=>{
-        if(anomaly.source==='manual'&&!clue(source.id).anomalies.some((item)=>item.id===anomaly.id)){
-          draft.anomalies.splice(activeIndex,1); ui.activeAnomaly[source.id]=Math.max(0,activeIndex-1); renderApp(); toast('已移除新增异常项'); return;
-        }
-        showModal({title:'删除异常项',body:'<div class="warning-box">确认后，此异常项将从当前课堂分析结果中移除。</div>',confirmText:'确认删除',confirmClass:'danger',onConfirm:()=>{anomaly.deleted=true;anomaly.recipients=[];saveAnalysisResult(source,draft,anomaly,'已删除异常项');}});
+        showModal({title:'删除异常项',body:'<div class="warning-box">确认后，此异常项立即从当前结果中删除。其他未保存修改继续保留。</div>',confirmText:'确认删除',confirmClass:'danger',onCancel:refreshDrawer,onConfirm:()=>saveAnalysisResult(source,draft,anomaly)});
       });
     }
   }
@@ -1231,6 +1551,33 @@
     if (typeof source.lessonReview.comment !== 'string') source.lessonReview.comment='';
     if (!source.lessonReview.rubric) source.lessonReview.rubric={};
     return source.lessonReview;
+  }
+
+  function showRemoteShoutDrawer(source, ss, readOnly) {
+    const shout = source.remoteShout || { target: 'teacher', message: '', sentAt: '' };
+    const body = `${readOnly ? '<div class="read-only-banner">区域管理员仅可查看喊话记录，不能发起远程喊话。</div>' : '<div class="read-only-banner">演示模式：发送后记录一次课堂远程喊话，不接入真实音频或广播设备。</div>'}<div class="review-context">${escapeHtml(klass(ss.classId).name)} · ${escapeHtml(person(ss.teacherId).name)} · ${fmtDate(ss.startAt)}</div><div class="form-grid"><div class="field"><label for="shout-target">喊话目标</label><select id="shout-target" class="control" ${readOnly?'disabled':''}>${option('teacher','教师全景',shout.target)}${option('students','学生全景',shout.target)}</select></div><div class="field wide"><label for="shout-message">喊话内容</label><textarea id="shout-message" class="control" maxlength="120" rows="4" placeholder="请输入需要传达给课堂的内容" ${readOnly?'disabled':''}>${escapeHtml(shout.message || '')}</textarea></div></div>${shout.sentAt ? `<div class="muted" style="margin-top:12px">最近一次：${escapeHtml(shout.message)} · ${fmtDate(shout.sentAt)}</div>` : ''}${readOnly?'':'<div class="drawer-actions"><button class="btn primary" id="send-remote-shout">发送喊话</button></div>'}`;
+    showDrawer('远程喊话', body);
+    if (readOnly) return;
+    portal.querySelector('#send-remote-shout').addEventListener('click', () => {
+      const message = portal.querySelector('#shout-message').value.trim();
+      if (!message) { toast('请输入喊话内容', 'warning'); return; }
+      source.remoteShout = { target: portal.querySelector('#shout-target').value, message, sentAt: seed.DEMO_NOW };
+      saveDB(); closePortal(); toast('远程喊话已发送（演示）');
+    });
+  }
+
+  function showInviteReviewDrawer(source, ss, readOnly) {
+    const invite = source.reviewInvite || { reviewer: '', deadline: '', note: '', invitedAt: '' };
+    const reviewers = db.people.filter((item) => item.role === '校级管理员' || item.role === '区域管理员');
+    const body = `${readOnly ? '<div class="read-only-banner">区域管理员仅可查看点评邀请记录。</div>' : '<div class="read-only-banner">邀请后，点评人将在演示环境收到待点评记录。</div>'}<div class="review-context">${escapeHtml(klass(ss.classId).name)} · ${escapeHtml(person(ss.teacherId).name)} · ${fmtDate(ss.startAt)}</div><div class="form-grid"><div class="field"><label for="review-invite-person">邀请点评人</label><select id="review-invite-person" class="control" ${readOnly?'disabled':''}>${option('','请选择点评人',invite.reviewer)}${reviewers.map((item)=>option(item.id,item.name,invite.reviewer)).join('')}</select></div><div class="field"><label for="review-invite-deadline">完成期限</label><input id="review-invite-deadline" class="control" type="date" value="${escapeHtml(invite.deadline || '')}" ${readOnly?'disabled':''}/></div><div class="field wide"><label for="review-invite-note">邀请说明（选填）</label><textarea id="review-invite-note" class="control" rows="3" maxlength="200" ${readOnly?'disabled':''} placeholder="说明希望重点关注的内容">${escapeHtml(invite.note || '')}</textarea></div></div>${invite.invitedAt ? `<div class="muted" style="margin-top:12px">已发送邀请 · ${escapeHtml(invite.invitedAt)}</div>` : ''}${readOnly?'':'<div class="drawer-actions"><button class="btn primary" id="send-review-invite">发送邀请</button></div>'}`;
+    showDrawer('邀请点评', body);
+    if (readOnly) return;
+    portal.querySelector('#send-review-invite').addEventListener('click', () => {
+      const reviewer = portal.querySelector('#review-invite-person').value;
+      if (!reviewer) { toast('请选择点评人', 'warning'); return; }
+      source.reviewInvite = { reviewer, deadline: portal.querySelector('#review-invite-deadline').value, note: portal.querySelector('#review-invite-note').value.trim(), invitedAt: seed.DEMO_NOW, status: 'pending' };
+      saveDB(); closePortal(); toast('点评邀请已发送');
+    });
   }
 
   function showTextReviewDrawer(source, ss, readOnly) {
@@ -1274,20 +1621,19 @@
     const groupIssues = insight.visible.filter((item) => categoryMatches(type(item.typeId)?.category, groupId));
     const issueTypeIds = unique(groupIssues.map((item) => item.typeId));
     const normalCount = groupTypes.filter((item) => insight.statusByType[item.id]?.state === 'normal').length;
-    const rows = groupTypes.map((item) => {
+    const priority = { issue:0, unavailable:1, normal:2 };
+    const rows = [...groupTypes].sort((a,b) => priority[insight.statusByType[a.id]?.state] - priority[insight.statusByType[b.id]?.state]).map((item) => {
         const occurrences = groupIssues.filter((issue) => issue.typeId === item.id);
         const isIssue = occurrences.length > 0;
         const metricStatus = insight.statusByType[item.id] || { state: 'normal' };
         const isUnavailable = metricStatus.state === 'unavailable';
-        const meta = ruleCriteriaSummary(item, insight.ruleSnapshot);
+        const meta = isIssue && occurrences.some(issue => !issue.corrected) ? ruleCriteriaSummary(item, insight.ruleSnapshot) : '';
         const result = isIssue
-          ? `<div class="metric-insight-result issue-result"><span>发现 ${occurrences.length} 项</span>${occurrences.map((issue) => `<button data-portrait-seek="${draft.anomalies.indexOf(issue)}">${fmtClock(issue.occurredSecond)} 回看</button>`).join('')}</div>`
+          ? `<div class="metric-insight-result issue-result"><span>发现 ${occurrences.length} 项</span>${occurrences.map((issue) => `<button data-portrait-seek="${draft.anomalies.indexOf(issue)}" ${canReplayLesson(ss,issue.occurredSecond)?'':'disabled'}>${lessonClock(ss,issue.occurredSecond)} 回看</button>`).join('')}</div>`
           : isUnavailable
             ? `<div class="metric-insight-result unavailable-result"><span>分析异常</span><small>${escapeHtml(metricStatus.reason || item.unavailablePolicy || '分析所需数据不足')}</small></div>`
-          : item.id === 'student_participation'
-            ? `<div class="metric-insight-result normal-result participation-result"><span>正常 · ${insight.participation} 分</span><button data-detail-action="participation">查看变化 ›</button>${participationTrendChart(insight.participationValues)}</div>`
-            : `<div class="metric-insight-result normal-result"><span>正常</span><small>未触发异常规则</small></div>`;
-        return `<article class="metric-insight-row ${isIssue ? 'has-issue' : isUnavailable ? 'is-unavailable' : 'is-normal'}"><div class="metric-insight-main"><strong>${escapeHtml(item.label)}</strong><span>${escapeHtml(meta || '已按当前规则完成分析')}</span><small>${escapeHtml(`${item.applicableScene || anomalyScene(item.id)} · ${item.signalSource || '课堂音视频'}`)}</small></div><div class="metric-insight-status">${isIssue ? tag(['需关注', 'orange']) : isUnavailable ? tag(['分析异常', 'gray']) : tag(['正常', 'green'])}</div>${result}</article>`;
+            : '<div class="metric-insight-result normal-result"><span>正常</span></div>';
+        return `<article class="metric-insight-row ${isIssue ? 'has-issue' : isUnavailable ? 'is-unavailable' : 'is-normal'}"><div class="metric-insight-main"><strong>${escapeHtml(item.label)}</strong>${meta ? `<span>${escapeHtml(meta)}</span>` : ''}</div><div class="metric-insight-status">${isIssue ? tag(['需关注', 'orange']) : isUnavailable ? tag(['分析异常', 'gray']) : tag(['正常', 'green'])}</div>${result}</article>`;
       }).join('');
     const unavailableCount = groupTypes.filter((item) => insight.statusByType[item.id]?.state === 'unavailable').length;
     const body = `<div class="behavior-insight-summary${unavailableCount ? ' has-unavailable' : ''}"><div><span>需关注</span><strong>${groupIssues.length} 项异常</strong></div><div><span>正常</span><strong>${normalCount} 项指标</strong></div>${unavailableCount ? `<div><span>分析异常</span><strong>${unavailableCount} 项指标</strong></div>` : ''}</div><div class="metric-insight-list">${rows}</div><div class="drawer-actions"><button class="btn" id="open-group-management">查看异常项</button></div>`;
@@ -1324,43 +1670,87 @@
     portal.querySelector('#save-rubric-review').addEventListener('click',()=>{if(ui.role==='region'){toast('区域管理员仅可查看评价','warning');return;}portal.querySelectorAll('.rubric-input').forEach((el)=>{review.rubric[el.dataset.rubricKey]=el.value;});review.updatedAt=seed.DEMO_NOW;review.updatedBy=currentUser()?.name||'校级管理员';saveDB();renderApp();toast('课堂评价已保存');});
   }
 
+  function validateResultDraft(source, draft, reason = '') {
+    const ss = session(source.sessionId);
+    const snapshot = ruleSnapshotForSession(ss.id);
+    if (reason.length > 200) return { field: 'reason', message: '修改原因最多 200 字' };
+    for (const item of draft.anomalies.filter((entry) => !entry.deleted)) {
+      const baseline = draft._baseAnomalies?.find((entry) => entry.id === item.id) || source.anomalies.find((entry) => entry.id === item.id);
+      const selected = type(item.typeId);
+      if (!baseline || !selected || snapshot.enabledTypes?.[item.typeId] !== true || categoryGroupId(type(baseline.typeId)?.category) !== categoryGroupId(selected.category)) return { id: item.id, field: 'typeId', message: '请选择原一级分类内、本课堂规则已启用的指标' };
+      if (!Number.isInteger(item.occurredSecond) || !occurrenceMatchesScene(item.typeId, item.occurredSecond, ss)) return { id: item.id, field: 'occurredSecond', message: `${selected.label}的发生时间须为有效分析时段内的 HH:mm:ss` };
+      const isTeacher = selected.category === 'teacher';
+      if ((isTeacher && (item.teacherId !== ss.teacherId || item.classId)) || (!isTeacher && (item.classId !== ss.classId || item.teacherId))) return { id: item.id, field: 'object', message: '问题对象必须为本课堂教师或整个班级' };
+    }
+    return null;
+  }
+
+  function correctedResultItem(item, baseline, ss) {
+    const next = clone(item);
+    const changed = !baseline || JSON.stringify(resultEditFields([item])) !== JSON.stringify(resultEditFields([baseline]));
+    if (!changed) return next;
+    // 原 AI 观测与证据留在后台基线/审计；当前修正结果不借用原识别依据。
+    Object.keys(next).filter((key) => /^(evidence|rationale|confidence|observ|actual|threshold|matched|criterion|recognition)/i.test(key)).forEach((key) => delete next[key]);
+    const isTeacher = type(next.typeId)?.category === 'teacher';
+    Object.assign(next, { category: type(next.typeId)?.category, objectKind: isTeacher ? 'teacher' : 'class', teacherId: isTeacher ? ss.teacherId : null, classId: isTeacher ? null : ss.classId, position: isTeacher ? '' : '整个班级', corrected: true, recipients: [] });
+    return next;
+  }
+
   function saveAnalysisResult(source,draft,anomaly,message) {
-    if(ui.role==='region'){toast('区域管理员仅可查看分析结果','warning');return;}
-    const current=clue(source.id);
-    if(current.conflictDemo&&!current.conflictTriggered){
-      current.conflictTriggered=true;
-      current.revision+=1;
-      current.lastUpdatedAt=seed.DEMO_NOW;
-      current.lastUpdatedBy='王海燕';
-      saveDB();
+    const current = clue(source.id);
+    const ss = session(current?.sessionId);
+    if (!current || ui.role !== 'school' || ss?.schoolId !== ui.schoolId) { toast('当前身份不可修改此课堂结果','warning'); return false; }
+    const deleting = Boolean(anomaly);
+    const savedTarget = deleting ? current.anomalies.find((item) => item.id === anomaly.id && !item.deleted) : null;
+    if (deleting && !savedTarget) return false;
+    if (!deleting && !hasClueChanges(draft)) return false;
+    const reason = deleting ? '' : String(message ?? draft._editReason ?? '').trim();
+    if (!deleting) {
+      const invalid = validateResultDraft(current, draft, reason);
+      if (invalid) {
+        draft._validationError = invalid;
+        if (invalid.id) { ui.activeAnomaly[current.id] = draft.anomalies.findIndex((item) => item.id === invalid.id); ui.anomalyEditor[`${draft.id}:${invalid.id}`] = true; }
+        showAnalysisDrawer(current,draft,ss,false);
+        focusPortal(invalid.field === 'reason' ? '#batch-edit-reason' : `[data-field="${invalid.field}"]`);
+        toast(invalid.message,'error');
+        return false;
+      }
     }
-    if(current.revision!==draft._baseRevision){
-      const latestRevision=current.revision;
-      draft._baseRevision=latestRevision;
-      showModal({
-        title:'结果版本冲突',
-        body:`<div class="warning-box">王海燕已将结果更新到 V${latestRevision}。系统没有覆盖对方修改。</div><p class="muted" style="margin-top:12px">选择“刷新最新结果”将放弃当前输入；选择“保留我的修改”可返回后再次保存，把本次修改重新应用到最新版本。</p>`,
-        confirmText:'刷新最新结果',
-        cancelText:'保留我的修改',
-        onConfirm:()=>{ui.clueDrafts[source.id]=clone(current);ui.clueDrafts[source.id]._baseRevision=current.revision;renderApp();toast('已刷新到最新结果');}
-      });
-      return;
+    const beforeSnapshot = clone(current);
+    const before = resultState(current,current.anomalies);
+    if (deleting) current.anomalies = current.anomalies.map((item) => item.id === savedTarget.id ? { ...item, deleted: true, result: 'deleted', recipients: [] } : item);
+    else current.anomalies = draft.anomalies.map((item) => correctedResultItem(item, current.anomalies.find((original) => original.id === item.id), ss));
+    current.revision = Number(current.revision || 0) + 1;
+    current.lastUpdatedAt = new Date().toISOString();
+    current.lastUpdatedBy = currentUser()?.name || '校级管理员';
+    const after = updateCurrentResult(current);
+    current.history = current.history || [];
+    current.history.push({ version:current.revision, author:current.lastUpdatedBy, at:current.lastUpdatedAt, summary:deleting?'删除异常项':'修改异常', reason, before:clone(beforeSnapshot.anomalies), snapshot:clone(current.anomalies), diff:`${before.issueCount} 项 → ${after.issueCount} 项` });
+    try {
+      if (saveDB() === false) throw new Error('persist failed');
+    } catch (_) {
+      Object.keys(current).forEach((key) => delete current[key]);
+      Object.assign(current,beforeSnapshot);
+      syncFormalIssues();
+      showAnalysisDrawer(current,draft,ss,false);
+      toast('保存失败，修改仍保留。请检查浏览器存储后重试。','error');
+      return false;
     }
-    const before=resultState(current,current.anomalies);
-    draft.anomalies.forEach((item)=>{item.recipients=sanitizeNoticeRecipients(item.recipients,session(source.sessionId));});
-    current.anomalies=clone(draft.anomalies);
-    current.revision+=1;
-    current.lastUpdatedAt=seed.DEMO_NOW;
-    current.lastUpdatedBy=currentUser()?.name||'校级管理员';
-    const after=updateCurrentResult(current);
-    current.history=current.history||[];
-    current.history.push({version:current.revision,author:current.lastUpdatedBy,at:current.lastUpdatedAt,summary:message||'人工调整后重新计算课堂结果',diff:`${before.anomalyStatus==='issue'?'有异常':'无异常'} ${before.issueCount} 项 → ${after.anomalyStatus==='issue'?'有异常':'无异常'} ${after.issueCount} 项；${after.completeness==='partial'?'部分分析异常':'分析完整'}`,snapshot:clone(current.anomalies)});
-    ui.clueDrafts[source.id]=clone(current);
-    ui.clueDrafts[source.id]._baseRevision=current.revision;
-    if(anomaly)delete ui.anomalyEditor[`${draft.id}:${anomaly.id}`];
-    saveDB();
-    toast(message||'分析结果已保存');
+    if (deleting) {
+      const removed = current.anomalies.find((item) => item.id === savedTarget.id);
+      draft.anomalies = draft.anomalies.map((item) => item.id === removed.id ? clone(removed) : item);
+      draft._baseAnomalies = (draft._baseAnomalies || resultEditFields(beforeSnapshot.anomalies)).map((item) => item.id === removed.id ? resultEditFields([removed])[0] : item);
+      draft._baseRevision = current.revision;
+      delete draft._timeInputs?.[removed.id];
+      delete ui.anomalyEditor[`${draft.id}:${removed.id}`];
+      delete draft._validationError;
+    } else {
+      clearClueDraft(current.id);
+      getClueDraft(current.id);
+    }
+    toast(deleting?'删除成功':'修改成功');
     renderApp();
+    return true;
   }
 
   function taskListPage() {
@@ -1439,29 +1829,84 @@
     });
   }
 
+  function ruleValueError(raw, { min = 0, max = 9999, step = 1, unit = '' } = {}) {
+    if (raw == null || String(raw).trim() === '') return '请填写数值';
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return '请输入有效数值';
+    if (value < min || value > max) return `请输入 ${min}–${max}${unit}之间的数值`;
+    if (step === 1 && !Number.isInteger(value)) return '请输入整数';
+    const steps = (value - min) / step;
+    if (step > 0 && Math.abs(steps - Math.round(steps)) > 1e-8) return `请以 ${min}${unit}为起点，按 ${step}${unit}步长设置`;
+    return '';
+  }
+
+  function ruleWindowError(raw) { return ruleValueError(raw, { min: 5, max: 20, step: 1, unit: '分钟' }); }
+
+  function setRuleInputError(input, message, errorElement) {
+    if (!input) return;
+    input.classList.toggle('is-invalid', Boolean(message));
+    input.setAttribute('aria-invalid', String(Boolean(message)));
+    if (errorElement) { errorElement.textContent = message; errorElement.hidden = !message; }
+  }
+
+  function ruleObservationWindow(anomalyType, rule) {
+    if (anomalyType.scene === 'break' || anomalyType.category === 'student_break') {
+      return `课前 ${rule.preClassMinutes ?? 10} 分钟与课后 ${rule.postClassMinutes ?? 10} 分钟；有相邻课堂时截断到真实课间，不侵入相邻课堂`;
+    }
+    if (anomalyType.id === 'teacher_absent') return '课表开始至结束时间，按上课与下课边界判断迟到、早退';
+    return anomalyType.observationWindow || '课表开始至结束时间';
+  }
+
+  function ruleDraftErrors(draft) {
+    const errors = [];
+    ['preClassMinutes', 'postClassMinutes'].forEach((key) => {
+      const message = ruleWindowError(draft[key] ?? 10);
+      if (message) errors.push({ key, message });
+    });
+    db.anomalyTypes.forEach((anomalyType) => {
+      const values = ruleCriteriaValues(anomalyType, draft);
+      (anomalyType.criteria || []).forEach((criterion) => {
+        const message = ruleValueError(values[criterion.id], criterion);
+        if (message) errors.push({ typeId: anomalyType.id, criterionId: criterion.id, message });
+      });
+    });
+    return errors;
+  }
+
   function showRuleCriteriaEditor(typeId, schoolId, draft, readOnly) {
     const anomalyType = type(typeId);
     if (!anomalyType) return;
     const values = ruleCriteriaValues(anomalyType, draft);
     const criteria = anomalyType.criteria || [];
-    const profile = `<section class="metric-profile-card"><h3>指标定义与适用前提</h3><dl><dt>适用场景</dt><dd>${escapeHtml(anomalyType.applicableScene || anomalyScene(anomalyType.id))}</dd><dt>分析来源</dt><dd>${escapeHtml(anomalyType.signalSource || '课堂音视频')}</dd><dt>观测窗口</dt><dd>${escapeHtml(anomalyType.observationWindow || '整节课堂')}</dd><dt>聚合方式</dt><dd>${escapeHtml(anomalyType.aggregation || '按学校规则汇总')}</dd><dt>分析异常条件</dt><dd>${escapeHtml(anomalyType.unavailablePolicy || '分析所需数据不足时不输出结论')}</dd><dt>证据要求</dt><dd>${escapeHtml(anomalyType.evidenceRequirement || '保留必要时间点和来源片段')}</dd><dt>可信度规则</dt><dd>${escapeHtml(anomalyType.confidencePolicy || '达到算法门槛后再与规则比较')}</dd></dl>${anomalyType.governanceNote ? `<div class="metric-governance-note"><strong>使用注意</strong><span>${escapeHtml(anomalyType.governanceNote)}</span></div>` : ''}</section>`;
-    const body = `<div class="rule-criteria-intro"><strong>${escapeHtml(anomalyType.label)}</strong><span>${escapeHtml(anomalyType.ruleLabel)}</span><small>每个观测条件独立判断，任一条件达到设定值即生成对应异常项。</small></div>${profile}<div class="rule-criteria-editor-list">${criteria.map((criterion) => `<div class="rule-criterion-card"><div class="rule-criterion-copy"><strong>${escapeHtml(criterion.label)}</strong><span>${escapeHtml(criterion.help)}</span></div><div class="rule-criterion-input"><span>${escapeHtml(criterion.operatorLabel)}</span><input class="control rule-criterion-value" type="number" data-criterion="${criterion.id}" value="${values[criterion.id]}" min="${criterion.min ?? 0}" max="${criterion.max ?? 9999}" step="${criterion.step ?? 1}" ${readOnly ? 'disabled' : ''}/><em>${escapeHtml(criterion.unit)}</em></div></div>`).join('')}</div>${readOnly ? '<div class="drawer-actions"><button class="btn" data-drawer-close-action>关闭</button></div>' : '<div class="drawer-actions"><button class="btn" data-drawer-close-action>取消</button><button class="btn primary" id="save-rule-criteria">保存设置</button></div>'}`;
+    const profile = `<section class="metric-profile-card"><h3>指标定义与适用前提</h3><dl><dt>适用场景</dt><dd>${escapeHtml(anomalyType.applicableScene || anomalyScene(anomalyType.id))}</dd><dt>分析来源</dt><dd>${escapeHtml(anomalyType.signalSource || '课堂音视频')}</dd><dt>观测窗口</dt><dd>${escapeHtml(ruleObservationWindow(anomalyType, draft))}</dd><dt>聚合方式</dt><dd>${escapeHtml(anomalyType.aggregation || '按学校规则汇总')}</dd><dt>分析异常条件</dt><dd>${escapeHtml(anomalyType.unavailablePolicy || '分析所需数据不足时不输出结论')}</dd><dt>证据要求</dt><dd>${escapeHtml(anomalyType.evidenceRequirement || '保留必要时间点和来源片段')}</dd><dt>可信度规则</dt><dd>${escapeHtml(anomalyType.confidencePolicy || '达到算法门槛后再与规则比较')}</dd></dl>${anomalyType.governanceNote ? `<div class="metric-governance-note"><strong>使用注意</strong><span>${escapeHtml(anomalyType.governanceNote)}</span></div>` : ''}</section>`;
+    const body = `<div class="rule-criteria-intro"><strong>${escapeHtml(anomalyType.label)}</strong><span>${escapeHtml(anomalyType.ruleLabel)}</span><small>每个观测条件独立判断，任一条件达到设定值即生成对应异常项。</small></div>${profile}<div class="rule-criteria-editor-list">${criteria.map((criterion) => `<div class="rule-criterion-card"><div class="rule-criterion-copy"><strong id="criterion-label-${criterion.id}">${escapeHtml(criterion.label)}</strong><span>${escapeHtml(criterion.help)}</span><small>${criterion.min ?? 0}–${criterion.max ?? 9999}${escapeHtml(criterion.unit)}，步长 ${criterion.step ?? 1}${escapeHtml(criterion.unit)}</small></div><div class="rule-criterion-input"><span>${escapeHtml(criterion.operatorLabel)}</span><input class="control rule-criterion-value" type="number" data-criterion="${criterion.id}" value="${escapeHtml(values[criterion.id])}" min="${criterion.min ?? 0}" max="${criterion.max ?? 9999}" step="${criterion.step ?? 1}" aria-labelledby="criterion-label-${criterion.id}" aria-describedby="criterion-error-${criterion.id}" ${readOnly ? 'disabled' : ''}/><em>${escapeHtml(criterion.unit)}</em></div><div class="field-error" id="criterion-error-${criterion.id}" role="alert" hidden></div></div>`).join('')}</div>${readOnly ? '<div class="drawer-actions"><button class="btn" data-drawer-close-action>关闭</button></div>' : '<div class="drawer-actions"><button class="btn" data-drawer-close-action>取消</button><button class="btn primary" id="save-rule-criteria">保存设置</button></div>'}`;
     showDrawer(`${anomalyType.label}判定设置`, body);
     portal.querySelectorAll('[data-drawer-close-action]').forEach((el) => el.addEventListener('click', closePortal));
     if (readOnly) return;
+    const readInputs = () => Object.fromEntries(criteria.map((criterion) => [criterion.id, portal.querySelector(`[data-criterion="${criterion.id}"]`)?.value ?? '']));
+    const initialInputs = JSON.stringify(readInputs());
+    ui.portalGuard = { isDirty: () => JSON.stringify(readInputs()) !== initialInputs, discard: () => {} };
+    const validateInput = (criterion) => {
+      const input = portal.querySelector(`[data-criterion="${criterion.id}"]`);
+      const message = ruleValueError(input?.value, criterion);
+      setRuleInputError(input, message, portal.querySelector(`#criterion-error-${criterion.id}`));
+      return message;
+    };
+    criteria.forEach((criterion) => portal.querySelector(`[data-criterion="${criterion.id}"]`)?.addEventListener('input', () => validateInput(criterion)));
     portal.querySelector('#save-rule-criteria').addEventListener('click', () => {
       const nextValues = {};
       let invalid = null;
       criteria.forEach((criterion) => {
         const input = portal.querySelector(`[data-criterion="${criterion.id}"]`);
-        const value = Number(input?.value);
-        if (!Number.isFinite(value) || value < (criterion.min ?? 0) || value > (criterion.max ?? 9999)) invalid = criterion;
-        nextValues[criterion.id] = value;
+        if (validateInput(criterion) && !invalid) invalid = input;
+        nextValues[criterion.id] = Number(input?.value);
       });
-      if (invalid) { toast(`${invalid.label}请输入 ${invalid.min}–${invalid.max}${invalid.unit}之间的数值`, 'error'); return; }
+      if (invalid) { invalid.focus(); return; }
       if (!draft.criteria) draft.criteria = {};
       draft.criteria[anomalyType.id] = nextValues;
+      if (!draft.thresholds) draft.thresholds = {};
       draft.thresholds[anomalyType.id] = nextValues[criteria[0]?.id] ?? null;
+      ui.portalGuard = null;
       closePortal();
       renderApp();
       toast(`${anomalyType.label}判定设置已更新，请保存巡课规则`);
@@ -1470,15 +1915,21 @@
 
   function rulesPage() {
     const viewSchoolId=ui.role==='school'?ui.schoolId:(ui.ruleSchoolId||'s1');
-    if(!ui.ruleDrafts[viewSchoolId])ui.ruleDrafts[viewSchoolId]=clone(db.rules[viewSchoolId]);
-    const draft=ui.ruleDrafts[viewSchoolId]; const readOnly=ui.role==='region';
+    const readOnly=ui.role==='region';
+    const currentRule=db.rules[viewSchoolId];
+    if(!readOnly&&!ui.ruleDrafts[viewSchoolId])ui.ruleDrafts[viewSchoolId]=clone(currentRule);
+    const draft=readOnly?currentRule:ui.ruleDrafts[viewSchoolId];
     const hasChanges=!readOnly&&JSON.stringify(draft)!==JSON.stringify(db.rules[viewSchoolId]);
     const groups=['teacher','student'];
+    const windowFields=[['preClassMinutes','课前分析时长'],['postClassMinutes','课后分析时长']].map(([key,label])=>{
+      const value=draft[key]??10; const error=readOnly?'':ruleWindowError(value);
+      return `<div class="rule-repeat-row"><label class="rule-name" for="rule-window-${key}">${label}</label><div class="repeat-config rule-window-field"><label><input id="rule-window-${key}" class="control rule-window-input${error?' is-invalid':''}" data-window="${key}" type="number" min="5" max="20" step="1" value="${escapeHtml(value)}" aria-label="${label}" aria-invalid="${Boolean(error)}" aria-describedby="rule-window-hint-${key} rule-window-error-${key}" ${readOnly?'disabled':''}/><span>分钟</span></label><small class="rule-window-hint" id="rule-window-hint-${key}">5–20 分钟整数，步长 1 分钟</small><div class="field-error" id="rule-window-error-${key}" role="alert" ${error?'':'hidden'}>${escapeHtml(error)}</div></div></div>`;
+    }).join('');
     const html=`<section class="page-body"><div class="page-header"><div><div class="rule-title-row"><h1 class="page-title">巡课规则</h1>${readOnly?'':`<span id="rule-dirty-status" class="rule-dirty-status${hasChanges?' is-dirty':''}" aria-live="polite">${hasChanges?'有未保存修改':'当前规则已保存'}</span>`}</div></div>${ui.role==='region'?'<div class="page-actions"><span class="tag orange">区域管理员只读</span></div>':''}</div>
       ${ui.role==='region'?`<div class="filter-bar"><select class="control" id="rule-school">${db.schools.map((s)=>option(s.id,s.name,viewSchoolId)).join('')}</select><div class="read-only-banner" style="margin:0">区域管理员可以查看学校规则，但不能编辑或下发统一规则。</div></div>`:''}
-      <div class="rule-version-panel"><div><span>当前学校</span><strong>${escapeHtml(school(viewSchoolId)?.name || '—')}</strong></div><div><span>生效版本</span><strong>${escapeHtml(draft.version || '—')}</strong></div><div><span>最近生效</span><strong>${fmtDate(draft.effectiveFrom || draft.updatedAt)}</strong></div><div><span>操作人</span><strong>${escapeHtml(draft.updatedBy || '系统管理员')}</strong></div><p>本版本仅适用于生效后新开始的课堂；已经开始的课堂继续使用任务创建时锁定的规则快照。</p></div>
+      <div class="rule-version-panel"><div><span>当前学校</span><strong>${escapeHtml(school(viewSchoolId)?.name || '—')}</strong></div><div><span>生效版本</span><strong>${escapeHtml(currentRule.version || '—')}</strong></div><div><span>最近生效</span><strong>${fmtDate(currentRule.effectiveFrom || currentRule.updatedAt)}</strong></div><div><span>操作人</span><strong>${escapeHtml(currentRule.updatedBy || '系统管理员')}</strong></div><p>本版本仅适用于生效后新开始的课堂；已经开始的课堂继续使用课表开始时锁定的规则快照。</p></div>
       <div class="rule-layout${readOnly?' read-only':''}"><nav class="rule-nav"><a data-scroll="rule-window">分析时段</a><a data-scroll="rule-teacher">教师课堂行为</a><a data-scroll="rule-student">学生行为</a></nav><div>
-        <section class="card rule-section" id="rule-window"><div class="card-header"><div><div class="card-title">分析时段</div><div class="muted">严格以课表开始、结束时间为边界</div></div></div><div class="card-body"><div class="rule-repeat-row"><div class="rule-name">课前分析时长</div><div class="repeat-config"><label><input class="control rule-window-input" data-window="preClassMinutes" type="number" min="5" max="20" step="1" value="${draft.preClassMinutes ?? 10}" ${readOnly?'disabled':''}/><span>分钟</span></label></div></div><div class="rule-repeat-row"><div class="rule-name">课后分析时长</div><div class="repeat-config"><label><input class="control rule-window-input" data-window="postClassMinutes" type="number" min="5" max="20" step="1" value="${draft.postClassMinutes ?? 10}" ${readOnly?'disabled':''}/><span>分钟</span></label></div></div></div></section>
+        <section class="card rule-section" id="rule-window"><div class="card-header"><div><div class="card-title">分析时段</div><div class="muted">严格以课表开始、结束时间为边界；以下配置全校统一生效</div></div></div><div class="card-body">${windowFields}</div></section>
         ${groups.map((group)=>ruleTypeSection(group,draft,readOnly)).join('')}
         ${readOnly?'':`<div class="rule-footer${hasChanges?' is-sticky':''}"><button class="btn" id="discard-rules" ${hasChanges?'':'disabled'}>恢复当前规则</button><button class="btn primary" id="save-rules" ${hasChanges?'':'disabled'}>保存巡课规则</button></div>`}
       </div></div>
@@ -1500,20 +1951,64 @@
     if(readOnly)return;
     const updateDirty=()=>updateRuleDirtyStatus(schoolId,draft);
     document.querySelectorAll('.rule-type').forEach((el)=>el.addEventListener('change',()=>{draft.enabledTypes[el.value]=el.checked;renderApp();}));
-    document.querySelectorAll('.rule-window-input').forEach((el)=>el.addEventListener('input',()=>{draft[el.dataset.window]=Math.max(5,Math.min(20,Number(el.value)));updateDirty();}));
+    document.querySelectorAll('.rule-window-input').forEach((el)=>el.addEventListener('input',()=>{
+      const error=ruleWindowError(el.value);
+      draft[el.dataset.window]=error?el.value:Number(el.value);
+      setRuleInputError(el,error,document.getElementById(`rule-window-error-${el.dataset.window}`));
+      updateDirty();
+    }));
     document.getElementById('discard-rules').addEventListener('click',()=>{ui.ruleDrafts[schoolId]=clone(db.rules[schoolId]);renderApp();toast('已恢复为当前生效规则');});
-    document.getElementById('save-rules').addEventListener('click',()=>{if(JSON.stringify(draft)===JSON.stringify(db.rules[schoolId])){toast('当前没有待保存修改');return;}const summary=describeRuleChanges(db.rules[schoolId],draft);showModal({title:'保存巡课规则',body:`<div class="rule-save-summary"><strong>本次变更</strong><ul>${summary.map((item)=>`<li>${escapeHtml(item)}</li>`).join('')}</ul></div><div class="warning-box">规则保存后，仅对之后新开始的课堂生效；进行中的课堂仍使用开始时的旧规则。</div>`,confirmText:'确认保存并生效',onConfirm:()=>{const match=String(draft.version).match(/\d+/);const currentNo=match?Number(match[0]):1;draft.version=`R${currentNo + 1}.0`;draft.updatedAt=seed.DEMO_NOW;draft.effectiveFrom=seed.DEMO_NOW;draft.updatedBy=ui.role==='school'?'林静':'宋倩';db.rules[schoolId]=clone(draft);saveDB();toast(`巡课规则 ${draft.version} 已生效`);renderApp();}});});
+    document.getElementById('save-rules').addEventListener('click',()=>{
+      const errors=ruleDraftErrors(draft);
+      if(errors.length){
+        errors.filter((error)=>error.key).forEach((error)=>setRuleInputError(document.querySelector(`[data-window="${error.key}"]`),error.message,document.getElementById(`rule-window-error-${error.key}`)));
+        const first=errors[0];
+        if(first.key)document.querySelector(`[data-window="${first.key}"]`)?.focus();
+        else {showRuleCriteriaEditor(first.typeId,schoolId,draft,false);portal.querySelector(`[data-criterion="${first.criterionId}"]`)?.focus();}
+        return;
+      }
+      if(JSON.stringify(draft)===JSON.stringify(db.rules[schoolId]))return;
+      const summary=describeRuleChanges(db.rules[schoolId],draft);
+      showModal({title:'保存巡课规则',body:`<div class="rule-save-summary"><strong>本次变更</strong><ul>${summary.map((item)=>`<li>${escapeHtml(item)}</li>`).join('')}</ul></div><div class="warning-box">规则保存后，仅对之后新开始的课堂生效；进行中的课堂仍使用课表开始时锁定的规则快照。</div>`,confirmText:'确认保存并生效',onConfirm:()=>{
+        if(!commitRuleDraft(schoolId,draft))return;
+        toast(`巡课规则 ${db.rules[schoolId].version} 已生效`);renderApp();
+      }});
+    });
+    updateDirty();
+  }
+
+  function commitRuleDraft(schoolId,draft) {
+    if(ui.role!=='school'||schoolId!==ui.schoolId||ruleDraftErrors(draft).length)return false;
+    const current=db.rules[schoolId];
+    if(JSON.stringify(draft)===JSON.stringify(current))return false;
+    const match=String(current.version).match(/\d+/);
+    const next=clone(draft);
+    next.version=`R${(match?Number(match[0]):1)+1}.0`;
+    next.updatedAt=seed.DEMO_NOW; next.effectiveFrom=seed.DEMO_NOW;
+    next.updatedBy=currentUser()?.name||'校级管理员';
+    db.rules[schoolId]=next;
+    try {
+      if(saveDB()===false){db.rules[schoolId]=current;return false;}
+    } catch(error) {db.rules[schoolId]=current;throw error;}
+    ui.ruleDrafts[schoolId]=clone(next);
+    return true;
   }
 
   function describeRuleChanges(current, draft) {
     const items = [];
-    const toggled = db.anomalyTypes.filter((item) => Boolean(current.enabledTypes[item.id]) !== Boolean(draft.enabledTypes[item.id])).length;
-    const criteriaChanged = db.anomalyTypes.filter((item) => JSON.stringify(current.criteria?.[item.id] || {}) !== JSON.stringify(draft.criteria?.[item.id] || {})).length;
-    if (toggled) items.push(`调整 ${toggled} 项指标的启停状态`);
-    if (criteriaChanged) items.push(`修改 ${criteriaChanged} 项指标的判定定义`);
-    if ((current.preClassMinutes ?? 10) !== (draft.preClassMinutes ?? 10)) items.push(`课前分析时长改为 ${draft.preClassMinutes} 分钟`);
-    if ((current.postClassMinutes ?? 10) !== (draft.postClassMinutes ?? 10)) items.push(`课后分析时长改为 ${draft.postClassMinutes} 分钟`);
-    return items.length ? items : ['更新巡课规则配置'];
+    db.anomalyTypes.forEach((anomalyType)=>{
+      const wasEnabled=Boolean(current.enabledTypes[anomalyType.id]);
+      const isEnabled=Boolean(draft.enabledTypes[anomalyType.id]);
+      if(wasEnabled!==isEnabled)items.push(`${anomalyType.label}：${wasEnabled?'已启用':'已停用'} → ${isEnabled?'已启用':'已停用'}`);
+      const before=ruleCriteriaValues(anomalyType,current); const after=ruleCriteriaValues(anomalyType,draft);
+      (anomalyType.criteria||[]).forEach((criterion)=>{
+        if(before[criterion.id]!==after[criterion.id])items.push(`${anomalyType.label} · ${criterion.label}：${before[criterion.id]}${criterion.unit} → ${after[criterion.id]}${criterion.unit}`);
+      });
+    });
+    [['preClassMinutes','课前分析时长'],['postClassMinutes','课后分析时长']].forEach(([key,label])=>{
+      if((current[key]??10)!==(draft[key]??10))items.push(`${label}：${current[key]??10} 分钟 → ${draft[key]??10} 分钟`);
+    });
+    return items;
   }
 
   function updateRuleDirtyStatus(schoolId,draft) {
@@ -1521,8 +2016,10 @@
     const status=document.getElementById('rule-dirty-status');
     const save=document.getElementById('save-rules');
     const discard=document.getElementById('discard-rules');
-    if(status){status.textContent=dirty?'有未保存修改':'当前规则已保存';status.classList.toggle('is-dirty',dirty);}
-    if(save)save.disabled=!dirty;
+    const invalid=ruleDraftErrors(draft).length>0;
+    if(status){status.textContent=dirty?(invalid?'有未保存修改，请修正输入':'有未保存修改'):'当前规则已保存';status.classList.toggle('is-dirty',dirty);}
+    document.querySelector('.rule-footer')?.classList.toggle('is-sticky',dirty);
+    if(save)save.disabled=!dirty||invalid;
     if(discard)discard.disabled=!dirty;
   }
 
@@ -1585,7 +2082,11 @@
   function noPermissionPage() { return {html:'<section class="page-body"><div class="card empty-state"><div class="empty-icon">⊘</div><div>暂无权限查看该内容</div><span class="muted">请切换到有权限的学校范围，或返回分析结果列表。</span><button class="btn primary" id="permission-back">返回分析结果</button></div></section>',setup:()=>{document.getElementById('permission-back')?.addEventListener('click',()=>navigate('clues'));}}; }
 
   function renderApp() {
+    window.AIPCMedia?.destroy();
     portal.innerHTML='';
+    ui.portalGuard = null;
+    ui.modalCancel = null;
+    ui.renderedHash = location.hash;
     const route=routeInfo(); let result; let active=route.page;
     if(route.page==='dashboard')result=dashboardPage();
     else if(route.page==='clues'&&route.id){result=clueDetailPage(route.id);active='clues';}
@@ -1622,8 +2123,24 @@
       renderApp();
       return;
     }
-    if (event.key === 'Escape' && portal.innerHTML) closePortal();
+    if (event.key === 'Escape' && portal.innerHTML) {
+      if (ui.modalCancel) ui.modalCancel();
+      else closePortal();
+    }
   });
-  window.addEventListener('hashchange',renderApp);
+  window.addEventListener('hashchange', () => {
+    const target = location.hash;
+    if (ui.renderedHash && ui.renderedHash !== target && hasUnsavedChanges()) {
+      history.replaceState(null, '', ui.renderedHash);
+      requestLeave(() => { location.hash = target; });
+    } else renderApp();
+  });
+  window.addEventListener('beforeunload', (event) => {
+    if (!hasUnsavedChanges()) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
   if(!location.hash)location.hash='#/dashboard'; else renderApp();
+  scheduleExportProgress();
+  if (storageNotice) setTimeout(() => toast(storageNotice, 'warning'), 0);
 })();

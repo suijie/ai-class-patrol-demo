@@ -1,6 +1,7 @@
 (function () {
   const DEMO_NOW = '2026-08-18T11:30:00+08:00';
-  const DEMO_VERSION = 'V0.64';
+  const DEMO_VERSION = 'V0.65';
+  const classroomTypes = ['授课', '随堂练习', '全堂考试'];
   const anomalyTypes = [
     { id: 'teacher_absent', category: 'teacher', label: '教师考勤', ruleLabel: '迟到、早退分别判定，任一命中即触发', defaultSeverity: 'important', criteria: [
       { id: 'late_minutes', label: '迟到', operatorLabel: '超过', defaultValue: 5, unit: '分钟', min: 1, max: 30, help: '超过课表上课时间仍未到岗' },
@@ -131,15 +132,15 @@
 
   function anomalyOccurrenceSecond(anomalyType, session, clueIndex, anomalyIndex) {
     const durationSeconds = session.duration * 60;
-    const breakSeconds = Math.min(600, Math.floor(durationSeconds / 3));
-    const classStart = breakSeconds;
-    const classEnd = Math.max(classStart, durationSeconds - breakSeconds);
+    const breakSeconds = 600;
+    const classStart = 0;
+    const classEnd = durationSeconds;
     const breakOnly = anomalyType.category === 'student_break' || anomalyType.scene === 'break';
     const offsetSeed = clueIndex * 173 + anomalyIndex * 221;
     if (breakOnly) {
       const useEndingBreak = (clueIndex + anomalyIndex) % 2 === 1;
-      if (!useEndingBreak) return 120 + (offsetSeed % Math.max(60, breakSeconds - 240));
-      return classEnd + 90 + (offsetSeed % Math.max(60, durationSeconds - classEnd - 180));
+      if (!useEndingBreak) return -breakSeconds + 120 + (offsetSeed % (breakSeconds - 240));
+      return classEnd + 90 + (offsetSeed % (breakSeconds - 180));
     }
     const safeStart = Math.min(classEnd - 90, classStart + 90);
     const safeSpan = Math.max(60, classEnd - safeStart - 90);
@@ -245,7 +246,7 @@
         completedAt: ['complete_issue', 'complete_none', 'partial', 'failed'].includes(status) ? day(Math.max(0, 1 + (index % 27)), 17, 20) : null,
         failures,
         modelVersion: `classroom-ai-2.${3 + (index % 3)}`,
-        ruleSnapshot: { version: `R${1 + (index % 4)}.0`, capturedAt: session.startAt, enabledTypes: JSON.parse(JSON.stringify(defaultEnabledTypes)), criteria: JSON.parse(JSON.stringify(defaultCriteria)) }
+        ruleSnapshot: { version: `R${1 + (index % 4)}.0`, capturedAt: session.startAt, preClassMinutes: 10, postClassMinutes: 10, dictionaryVersion: 'V1.0-r13', enabledTypes: JSON.parse(JSON.stringify(defaultEnabledTypes)), criteria: JSON.parse(JSON.stringify(defaultCriteria)) }
       };
     });
 
@@ -259,7 +260,7 @@
       const classInfo = classes.find((c) => c.id === session.classId);
       const partialIndex = task.status === 'partial' ? partialNo++ : -1;
       const deletedAiScenario = task.status === 'complete_issue' && index === 4;
-      const manualScenario = task.status === 'complete_issue' && index === 5;
+      const manualScenario = false;
       const anomalyCount = task.status === 'complete_none'
         ? 0
         : task.status === 'partial'
@@ -294,7 +295,7 @@
         };
       });
       anomalies.forEach((anomaly, anomalyIndex) => {
-        anomaly.evidence = [{ id: `e${index}_${anomalyIndex}_1`, start: Math.max(0, anomaly.occurredSecond - 20), end: Math.min(session.duration * 60, anomaly.occurredSecond + 32), camera: 1 }];
+        anomaly.evidence = [{ id: `e${index}_${anomalyIndex}_1`, start: Math.max(-600, anomaly.occurredSecond - 20), end: Math.min(session.duration * 60 + 600, anomaly.occurredSecond + 32), camera: anomaly.category === 'teacher' ? 1 : 2 }];
       });
       const aiBaseline = anomalies.filter((item) => item.source === 'ai').map((item) => ({
         ...JSON.parse(JSON.stringify(item)),
@@ -309,6 +310,7 @@
         id: `clue${index + 1}`,
         taskId: task.id,
         sessionId: session.id,
+        classroomType: classroomTypes[index % classroomTypes.length],
         category,
         aiCreatedAt: day(Math.max(0, 1 + (index % 27)), 18, 5),
         aiOriginalCount: aiBaseline.length,
@@ -316,7 +318,7 @@
         revision: adjusted ? 2 : 1,
         lastUpdatedAt: adjusted ? day(Math.max(0, index % 20), 16, 30) : null,
         lastUpdatedBy: adjusted ? (index % 2 ? '林静' : '方立新') : null,
-        conflictDemo: index === 1,
+        conflictDemo: false,
         conflictTriggered: false,
         anomalies,
         currentResult: {
@@ -473,8 +475,15 @@
       { id: 'export-failed-p90', userId: 'p90', fileName: '青川区AI巡课分析结果_20260816.xls', createdAt: day(2, 9, 30), status: 'failed', expiresAt: '', snapshot: [] }
     ];
 
+    // Already-formed results survive later video loss; these are reachable QA examples.
+    const partialVideo = sessions.find(item => item.id === clues.find(item => item.id === 'clue3')?.sessionId);
+    if (partialVideo) partialVideo.videoAvailability = { teacher: true, students: true, computer: false };
+    const removedVideo = sessions.find(item => item.id === clues.find(item => item.id === 'clue8')?.sessionId);
+    if (removedVideo) { removedVideo.videoDeleted = true; tasks.find(item => item.sessionId === removedVideo.id).videoStatus = 'deleted'; }
+
     return {
-      schemaVersion: 20,
+      schemaVersion: 21,
+      timeContractVersion: 2,
       demoVersion: DEMO_VERSION,
       generatedAt: DEMO_NOW,
       region,
@@ -499,6 +508,39 @@
     };
   }
 
+  function upgradeData(database) {
+    if (database.timeContractVersion !== 2) {
+      for (const result of database.clues || []) {
+        const ss = database.sessions.find(item => item.id === result.sessionId);
+        if (!ss) continue;
+        const duration = ss.duration * 60, formerBreak = Math.min(600, Math.floor(duration / 3));
+        for (const item of [...(result.anomalies || []), ...(result.aiBaseline || [])]) {
+          const metric = anomalyTypes.find(metric => metric.id === item.typeId);
+          if (metric?.scene === 'break' || metric?.category === 'student_break') {
+            item.occurredSecond = item.occurredSecond < formerBreak ? item.occurredSecond - formerBreak : item.occurredSecond + formerBreak;
+            (item.evidence || []).forEach(evidence => { evidence.start = Math.max(-600, item.occurredSecond - 20); evidence.end = Math.min(duration + 600, item.occurredSecond + 32); });
+          }
+        }
+      }
+    }
+    for (const item of database.tasks || []) {
+      item.ruleSnapshot ||= {};
+      item.ruleSnapshot.preClassMinutes ??= 10;
+      item.ruleSnapshot.postClassMinutes ??= 10;
+      item.ruleSnapshot.dictionaryVersion ??= 'V1.0-r13';
+      item.ruleSnapshot.capturedAt ||= database.sessions.find(ss => ss.id === item.sessionId)?.startAt;
+    }
+    for (const rule of Object.values(database.rules || {})) {
+      rule.preClassMinutes ??= 10; rule.postClassMinutes ??= 10;
+      rule.dictionaryVersion ??= 'V1.0-r13';
+    }
+    (database.clues || []).forEach((result, index) => {
+      if (!classroomTypes.includes(result.classroomType)) result.classroomType = classroomTypes[index % classroomTypes.length];
+    });
+    database.schemaVersion = 21; database.timeContractVersion = 2; database.demoVersion = DEMO_VERSION;
+    return database;
+  }
+
   window.AIPCDemoData = {
     DEMO_NOW,
     DEMO_VERSION,
@@ -509,6 +551,8 @@
     statusLabels,
     resultLabels,
     severityLabels,
-    createSeedData
+    classroomTypes,
+    createSeedData,
+    upgradeData
   };
 })();

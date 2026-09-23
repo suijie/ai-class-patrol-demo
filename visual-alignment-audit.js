@@ -146,7 +146,7 @@
     window.setTimeout(() => {
       const result = run();
       window.__AIPC_LAST_VISUAL_AUDIT__ = result;
-      if (!result.passed) console.warn('AI 巡课视觉对齐审计未通过', result.failures);
+      if (!result.passed) console.warn('AI 巡课视觉对齐审计未通过 ' + JSON.stringify(result));
     }, 0);
   }
 
