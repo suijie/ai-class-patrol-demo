@@ -1281,7 +1281,9 @@
       if (unavailableReasons[item.id]) return [item.id, { state: 'unavailable', reason: unavailableReasons[item.id] }];
       return [item.id, { state: 'normal' }];
     }));
-    const totalMetrics = enabledTypes.length;
+    const classroomTypeEnabled = snapshot?.classroomTypeEnabled !== false;
+    const classroomTypeStatus = classroomTypeEnabled ? { state: source.classroomType ? 'normal' : 'unavailable', reason: source.classroomType ? '' : '无法判断课堂类型' } : { state: 'disabled' };
+    const totalMetrics = enabledTypes.length + (classroomTypeEnabled ? 1 : 0);
     return {
       participation,
       participationValues,
@@ -1290,9 +1292,12 @@
       enabledTypes,
       statusByType,
       ruleSnapshot: snapshot,
+      classroomTypeEnabled,
+      classroomTypeStatus,
       totalMetrics,
-      normalMetrics: enabledTypes.filter((item) => statusByType[item.id].state === 'normal').length,
+      normalMetrics: enabledTypes.filter((item) => statusByType[item.id].state === 'normal').length + (classroomTypeStatus.state === 'normal' ? 1 : 0),
       unavailableMetrics: enabledTypes.filter((item) => statusByType[item.id].state === 'unavailable').length
+        + (classroomTypeStatus.state === 'unavailable' ? 1 : 0)
     };
   }
 
@@ -1319,9 +1324,48 @@
       const stateClass = groupAnomalies.length ? 'has-issue' : unavailableTypes.length ? 'is-unavailable' : 'is-normal';
       return `<article class="portrait-domain ${stateClass}"><div class="portrait-domain-head"><div><span>${escapeHtml(group.label)}</span><strong>${state}</strong></div><button class="text-link" data-detail-action="behavior-insight" data-behavior-group="${groupId}">${groupAnomalies.length ? '查看异常' : '查看分析'}</button></div>${issueList}${statusCopy}${indicatorSummary}</article>`;
     }).join('');
-    return `<section class="indicator-overview behavior-portrait" aria-label="分析详情"><div class="indicator-overview-heading"><div><h2>分析详情</h2></div></div>
-      <div class="portrait-summary-row${insight.unavailableMetrics ? ' has-unavailable' : ''}"><div><span>需关注</span><strong>${insight.visible.length}<small> 项异常</small></strong><em>${insight.visible.length ? '已命中规则，可回看证据' : '当前未发现异常'}</em></div><div><span>正常</span><strong>${insight.normalMetrics}<small> 项指标</small></strong><em>未触发异常规则</em></div>${insight.unavailableMetrics ? `<div><span>分析异常</span><strong>${insight.unavailableMetrics}<small> 项指标</small></strong><em>未形成结论，不计入正常</em></div>` : ''}</div>
+    const eventTimeline = lessonEventTimeline(draft, ss, insight);
+    const classroomTypeLabel = source.classroomType === '授课' ? '讲授课' : '练习课';
+    return `<section class="indicator-overview behavior-portrait" aria-label="分析详情与异常时间轴"><div class="indicator-overview-heading"><div><h2>分析详情</h2></div></div>
+      <p class="portrait-summary-line"><strong>分析概括：</strong>本课堂发现 <em class="is-issue">${insight.visible.length} 项异常</em>，<em class="is-normal">${insight.normalMetrics} 项指标正常</em>${insight.unavailableMetrics ? `，<em class="is-unavailable">${insight.unavailableMetrics} 项指标分析异常</em>` : ''}。</p>
+      ${eventTimeline}
       <div class="portrait-domain-grid">${groupDetails}</div>
+    </section>`;
+  }
+
+  function participationRatePanel(source, draft, ss) {
+    const values = lessonInsightData(source, draft, ss).participationValues;
+    const width = 1040;
+    const height = 214;
+    const left = 48;
+    const right = 22;
+    const top = 30;
+    const bottom = 38;
+    const chartWidth = width - left - right;
+    const chartHeight = height - top - bottom;
+    const minScale = 40;
+    const maxScale = 100;
+    const points = values.map((value, index) => ({
+      value,
+      x: left + index * (chartWidth / Math.max(1, values.length - 1)),
+      y: top + (maxScale - value) / (maxScale - minScale) * chartHeight,
+      second: Math.round(index * (ss.duration * 60) / Math.max(1, values.length - 1))
+    }));
+    const peak = points.reduce((best, point) => point.value > best.value ? point : best, points[0]);
+    const trough = points.reduce((best, point) => point.value < best.value ? point : best, points[0]);
+    const average = Math.round(values.reduce((sum, value) => sum + value, 0) / values.length);
+    const line = points.map((point, index) => `${index ? 'L' : 'M'}${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(' ');
+    const area = `${line} L${points[points.length - 1].x.toFixed(1)},${top + chartHeight} L${points[0].x.toFixed(1)},${top + chartHeight} Z`;
+    const grid = [40, 60, 80, 100].map((value) => {
+      const y = top + (maxScale - value) / (maxScale - minScale) * chartHeight;
+      return `<line x1="${left}" y1="${y}" x2="${width - right}" y2="${y}"/><text x="${left - 10}" y="${y + 4}" text-anchor="end">${value}%</text>`;
+    }).join('');
+    const xLabels = points.map((point) => `<text x="${point.x}" y="${height - 12}" text-anchor="middle">${lessonClock(ss,point.second).slice(0,5)}</text>`).join('');
+    const dots = points.map((point) => `<circle class="participation-rate-dot" cx="${point.x}" cy="${point.y}" r="3"/>`).join('');
+    const marker = (point, kind, label, offset) => `<g class="participation-rate-marker ${kind}"><line x1="${point.x}" y1="${point.y}" x2="${point.x}" y2="${point.y + offset}"/><circle cx="${point.x}" cy="${point.y}" r="6"/><rect x="${point.x - 50}" y="${point.y + offset - 16}" width="100" height="24" rx="4"/><text x="${point.x}" y="${point.y + offset + 1}" text-anchor="middle">${label} ${point.value}%</text></g>`;
+    return `<section class="card participation-rate-panel" aria-label="课堂抬头率曲线">
+      <div class="participation-rate-heading"><div><h2>课堂抬头率曲线</h2><p>按 5 分钟展示整堂课学生抬头率变化</p></div><div class="participation-rate-stats"><span>平均抬头率<strong>${average}%</strong></span><span class="peak">峰值<strong>${peak.value}% · ${lessonClock(ss,peak.second).slice(0,5)}</strong></span><span class="trough">谷值<strong>${trough.value}% · ${lessonClock(ss,trough.second).slice(0,5)}</strong></span></div></div>
+      <div class="participation-rate-chart"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="本课堂平均抬头率 ${average}%，峰值 ${peak.value}%，谷值 ${trough.value}%"><g class="participation-rate-grid">${grid}${xLabels}</g><path class="participation-rate-area" d="${area}"/><path class="participation-rate-line" d="${line}"/>${dots}${marker(peak,'peak','峰值',peak.y < 58 ? 34 : -24)}${marker(trough,'trough','谷值',trough.y > height - 72 ? -24 : 34)}</svg></div>
     </section>`;
   }
 
@@ -1338,7 +1382,7 @@
     const prePercent = -windowStart / span * 100;
     const classPercent = classEnd / span * 100;
     const postPercent = (windowEnd - classEnd) / span * 100;
-    return `<div class="portrait-event-timeline video-event-timeline" aria-label="异常时间定位"><div class="portrait-timeline-labels" style="grid-template-columns:${prePercent}% ${classPercent}% ${postPercent}%" aria-hidden="true"><span>课前</span><span>课表课堂</span><span>课后</span></div><div class="portrait-timeline-track"><span>${lessonClock(ss,windowStart)}</span><div class="portrait-timeline-line"><span class="portrait-timeline-segment is-break" style="left:0;width:${prePercent}%"></span><span class="portrait-timeline-segment is-class" style="left:${prePercent}%;width:${classPercent}%"></span><span class="portrait-timeline-segment is-break" style="left:${prePercent + classPercent}%;width:${postPercent}%"></span>${markers}<b class="portrait-timeline-tick is-first" style="left:${prePercent}%">${lessonClock(ss,0)}</b><b class="portrait-timeline-tick is-last" style="left:${prePercent + classPercent}%">${lessonClock(ss,classEnd)}</b></div><span>${lessonClock(ss,windowEnd)}</span></div></div>`;
+    return `<div class="portrait-event-timeline analysis-event-timeline" aria-label="异常时间轴"><div class="portrait-timeline-head"><strong>异常时间轴</strong><span>点击异常节点可回看对应画面</span></div><div class="portrait-timeline-labels" style="grid-template-columns:${prePercent}% ${classPercent}% ${postPercent}%" aria-hidden="true"><span>课前</span><span>课表课堂</span><span>课后</span></div><div class="portrait-timeline-track"><span>${lessonClock(ss,windowStart)}</span><div class="portrait-timeline-line"><span class="portrait-timeline-segment is-break" style="left:0;width:${prePercent}%"></span><span class="portrait-timeline-segment is-class" style="left:${prePercent}%;width:${classPercent}%"></span><span class="portrait-timeline-segment is-break" style="left:${prePercent + classPercent}%;width:${postPercent}%"></span>${markers}<b class="portrait-timeline-tick is-first" style="left:${prePercent}%">${lessonClock(ss,0)}</b><b class="portrait-timeline-tick is-last" style="left:${prePercent + classPercent}%">${lessonClock(ss,classEnd)}</b></div><span>${lessonClock(ss,windowEnd)}</span></div></div>`;
   }
 
   function analysisCategorySummary(draft, schoolId) {
@@ -1410,16 +1454,21 @@
     media.second = Math.max(bounds.windowStart, Math.min(bounds.windowEnd, media.second));
     const playbackSecond = media.second;
     const scopeLine = ui.role==='region' ? `${escapeHtml(school(ss.schoolId).name)} · ` : '';
-    const playerMarkup = `<div class="classroom-multi-grid synchronized-grid">${cameraSources.map((camera, index) => `<div class="video-pane ${index === 0 ? 'primary-pane' : ''} ${cameraAvailable(ss,camera.id,playbackSecond)?'':'is-unavailable'}" data-camera-pane="${camera.id}">${!ss.videoDeleted && ss.videoAvailability?.[camera.id] !== false ? `<video class="evidence-video" data-camera="${camera.id}" src="${camera.src}" muted playsinline preload="auto"></video>` : ''}<div class="camera-unavailable"><strong>该画面不可用</strong><span>${ss.videoDeleted?'视频已删除，文字结果继续保留':'当前时段无可用画面'}</span></div><button class="pane-label camera-switch" data-player-primary="${camera.id}" aria-label="切换${camera.label}为主画面">${camera.label}</button></div>`).join('')}</div>`;
+    const primaryCamera = cameraSources.find((camera) => camera.id === media.primary) || cameraSources[0];
+    const playerMarkup = `<div class="classroom-multi-grid synchronized-grid">${cameraSources.map((camera, index) => `<div class="video-pane ${camera.id === media.primary ? 'primary-pane' : ''} ${cameraAvailable(ss,camera.id,playbackSecond)?'':'is-unavailable'}" data-camera-pane="${camera.id}">${!ss.videoDeleted && ss.videoAvailability?.[camera.id] !== false ? `<video class="evidence-video" data-camera="${camera.id}" src="${camera.src}" muted playsinline preload="auto"></video>` : ''}<div class="camera-unavailable"><strong>该画面不可用</strong><span>${ss.videoDeleted?'视频已删除，文字结果继续保留':'当前时段无可用画面'}</span></div><button class="pane-label camera-switch" data-player-primary="${camera.id}" data-player-source="${camera.src}" aria-label="切换${camera.label}为主画面">${camera.label}</button></div>`).join('')}</div>`;
+    const classroomTypeLabel = source.classroomType === '授课' ? '讲授课' : '练习课';
+    const classroomTypeTop = insight.classroomTypeEnabled
+      ? `<span class="detail-classroom-type"><span>课堂类型</span><strong>${classroomTypeLabel}</strong></span>`
+      : '<span class="detail-classroom-type is-disabled"><span>课堂类型</span><strong>未启用</strong></span>';
     const readOnly = ui.role === 'region';
     const html = `<section class="page-body analysis-result-page">
       <div class="analysis-detail-heading"><div class="detail-top"><button class="back-link" id="back-clues">← 返回分析结果</button><span class="detail-separator">/</span><strong>${fmtDate(ss.startAt,false)} ${lessonClock(ss,0)}–${lessonClock(ss,ss.duration*60)} · ${escapeHtml(ss.subject)}</strong>${readOnly ? '<span class="tag blue">区域只读</span>' : ''}</div><div class="analysis-detail-actions"><button class="btn" data-detail-action="remote-shout">远程喊话</button><button class="btn" data-detail-action="invite-review">邀请点评</button><button class="btn" data-detail-action="text-review">文字点评</button><button class="btn" data-detail-action="rubric-review">评课表</button><button class="btn ${readOnly ? '' : 'primary'}" data-detail-action="management">${readOnly ? '查看分析结果' : '修正分析结果'}${visibleAnomalies.length ? `（${visibleAnomalies.length}）` : ''}</button></div></div>
-      <div class="page-header result-detail-header"><div><h1 class="page-title">课堂分析结果</h1><div class="page-subtitle">${scopeLine}${escapeHtml(room(ss.roomId).name)} · ${escapeHtml(klass(ss.classId).name)} · ${escapeHtml(person(ss.teacherId).name)}</div></div></div>
-      <div class="card video-panel analysis-video-panel"><div class="video-stage classroom-multi-stage">${playerMarkup}<div class="video-time" data-player-time>${lessonClock(ss,playbackSecond)}</div></div>
-        <div class="video-controlbar global-video-controlbar"><button class="video-control" data-player-toggle>播放</button><span class="video-current-time" data-player-time>${lessonClock(ss,playbackSecond)}</span><label class="player-progress-label"><span class="sr-only">按课堂时间定位</span><input data-player-progress aria-label="按课堂时间定位" type="range" min="${bounds.windowStart}" max="${bounds.windowEnd}" step="1" value="${playbackSecond}"></label><button class="video-control" data-player-sound>开启声音</button><label class="player-volume-label"><span class="sr-only">音量</span><input data-player-volume aria-label="音量" type="range" min="0" max="1" step="0.1" value="${media.volume}"></label><button class="video-control" data-player-fullscreen>全屏</button></div>
-        ${lessonEventTimeline(draft, ss, insight)}
+      <div class="page-header result-detail-header"><div><div class="result-title-line"><h1 class="page-title">课堂分析结果</h1>${classroomTypeTop}</div><div class="page-subtitle">${scopeLine}${escapeHtml(room(ss.roomId).name)} · ${escapeHtml(klass(ss.classId).name)} · ${escapeHtml(person(ss.teacherId).name)}</div></div></div>
+      <div class="card video-panel analysis-video-panel"><div class="video-stage classroom-multi-stage">${playerMarkup}</div>
+        <video class="native-master-player" data-master-player data-player-primary-source="${primaryCamera.id}" src="${primaryCamera.src}" controls playsinline preload="metadata" aria-label="课堂视频播放控制"></video>
       </div>
       ${behaviorPortrait(source, draft, ss)}
+      ${participationRatePanel(source, draft, ss)}
     </section>`;
     return { html, setup: () => bindClueDetail(source, draft, ss, anomaly, activeIndex) };
   }
@@ -1613,6 +1662,30 @@
     showDrawer('学生参与度变化', body);
   }
 
+  function normalMetricObservation(item, source, ss, insight) {
+    const expected = Number(klass(ss.classId)?.expected || 0);
+    const duration = Number(ss.duration || 40);
+    const values = {
+      teacher_absent: '迟到 0 次 · 早退 0 次',
+      teacher_phone: '使用手机 0 次 · 打电话 0 次 · 抽烟 0 次',
+      teacher_misconduct: '疑似体罚 0 次 · 疑似语言暴力 0 次',
+      teacher_schedule: '提前到位 0 分钟 · 拖堂 0 分钟',
+      teacher_attire: '3 分裤 0 次 · 5 分裤 0 次',
+      teacher_sitting: `累计就坐 ${Math.round(duration * 0.45)} 分钟 · 累计站立 ${Math.round(duration * 0.55)} 分钟`,
+      teacher_mandarin: '非普通话占比 0% · 连续非普通话 0 分钟',
+      teacher_frequent_exit: '出入教室 0 次',
+      student_discipline: '交头接耳 0 次 · 随意走动 0 次',
+      class_count: `实到 ${expected} 人 · 应到 ${expected} 人`,
+      student_participation: `平均抬头率 ${insight.participation ?? 79}% · 峰值 ${Math.max(...(insight.participationValues || [79]))}% · 谷值 ${Math.min(...(insight.participationValues || [79]))}%`,
+      student_phone: '使用手机 0 次 · 单次持续 0 秒',
+      student_desk: '趴桌 0 人 · 连续趴桌 0 分钟',
+      student_eating: '涉及人数 0 人 · 行为次数 0 次',
+      fighting: '涉及人数 0 人 · 行为持续 0 秒',
+      chasing: '涉及人数 0 人 · 行为持续 0 秒'
+    };
+    return values[item.id] || (item.criteria || []).map((criterion) => `${criterion.label} 0${criterion.unit || ''}`).join(' · ');
+  }
+
   function showBehaviorInsightDrawer(source, draft, ss, groupId) {
     const group = db.categoryGroups[groupId];
     if (!group) return;
@@ -1632,7 +1705,7 @@
           ? `<div class="metric-insight-result issue-result"><span>发现 ${occurrences.length} 项</span>${occurrences.map((issue) => `<button data-portrait-seek="${draft.anomalies.indexOf(issue)}" ${canReplayLesson(ss,issue.occurredSecond)?'':'disabled'}>${lessonClock(ss,issue.occurredSecond)} 回看</button>`).join('')}</div>`
           : isUnavailable
             ? `<div class="metric-insight-result unavailable-result"><span>分析异常</span><small>${escapeHtml(metricStatus.reason || item.unavailablePolicy || '分析所需数据不足')}</small></div>`
-            : '<div class="metric-insight-result normal-result"><span>正常</span></div>';
+            : `<div class="metric-insight-result normal-result"><span>正常</span><small class="normal-observation-value">${escapeHtml(normalMetricObservation(item, source, ss, insight))}</small></div>`;
         return `<article class="metric-insight-row ${isIssue ? 'has-issue' : isUnavailable ? 'is-unavailable' : 'is-normal'}"><div class="metric-insight-main"><strong>${escapeHtml(item.label)}</strong>${meta ? `<span>${escapeHtml(meta)}</span>` : ''}</div><div class="metric-insight-status">${isIssue ? tag(['需关注', 'orange']) : isUnavailable ? tag(['分析异常', 'gray']) : tag(['正常', 'green'])}</div>${result}</article>`;
       }).join('');
     const unavailableCount = groupTypes.filter((item) => insight.statusByType[item.id]?.state === 'unavailable').length;
@@ -1920,6 +1993,7 @@
     if(!readOnly&&!ui.ruleDrafts[viewSchoolId])ui.ruleDrafts[viewSchoolId]=clone(currentRule);
     const draft=readOnly?currentRule:ui.ruleDrafts[viewSchoolId];
     const hasChanges=!readOnly&&JSON.stringify(draft)!==JSON.stringify(db.rules[viewSchoolId]);
+    const classroomTypeEnabled=draft.classroomTypeEnabled!==false;
     const groups=['teacher','student'];
     const windowFields=[['preClassMinutes','课前分析时长'],['postClassMinutes','课后分析时长']].map(([key,label])=>{
       const value=draft[key]??10; const error=readOnly?'':ruleWindowError(value);
@@ -1927,9 +2001,10 @@
     }).join('');
     const html=`<section class="page-body"><div class="page-header"><div><div class="rule-title-row"><h1 class="page-title">巡课规则</h1>${readOnly?'':`<span id="rule-dirty-status" class="rule-dirty-status${hasChanges?' is-dirty':''}" aria-live="polite">${hasChanges?'有未保存修改':'当前规则已保存'}</span>`}</div></div>${ui.role==='region'?'<div class="page-actions"><span class="tag orange">区域管理员只读</span></div>':''}</div>
       ${ui.role==='region'?`<div class="filter-bar"><select class="control" id="rule-school">${db.schools.map((s)=>option(s.id,s.name,viewSchoolId)).join('')}</select><div class="read-only-banner" style="margin:0">区域管理员可以查看学校规则，但不能编辑或下发统一规则。</div></div>`:''}
-      <div class="rule-version-panel"><div><span>当前学校</span><strong>${escapeHtml(school(viewSchoolId)?.name || '—')}</strong></div><div><span>生效版本</span><strong>${escapeHtml(currentRule.version || '—')}</strong></div><div><span>最近生效</span><strong>${fmtDate(currentRule.effectiveFrom || currentRule.updatedAt)}</strong></div><div><span>操作人</span><strong>${escapeHtml(currentRule.updatedBy || '系统管理员')}</strong></div><p>本版本仅适用于生效后新开始的课堂；已经开始的课堂继续使用课表开始时锁定的规则快照。</p></div>
-      <div class="rule-layout${readOnly?' read-only':''}"><nav class="rule-nav"><a data-scroll="rule-window">分析时段</a><a data-scroll="rule-teacher">教师课堂行为</a><a data-scroll="rule-student">学生行为</a></nav><div>
+      <div class="rule-version-panel"><div><span>当前学校</span><strong>${escapeHtml(school(viewSchoolId)?.name || '—')}</strong></div><div><span>最近生效</span><strong>${fmtDate(currentRule.effectiveFrom || currentRule.updatedAt)}</strong></div><div><span>操作人</span><strong>${escapeHtml(currentRule.updatedBy || '系统管理员')}</strong></div><p>本规则仅适用于生效后新开始的课堂；已经开始的课堂继续使用课表开始时锁定的规则快照。</p></div>
+      <div class="rule-layout${readOnly?' read-only':''}"><nav class="rule-nav"><a data-scroll="rule-window">分析时段</a><a data-scroll="rule-classroom">课堂整体</a><a data-scroll="rule-teacher">教师课堂行为</a><a data-scroll="rule-student">学生行为</a></nav><div>
         <section class="card rule-section" id="rule-window"><div class="card-header"><div><div class="card-title">分析时段</div><div class="muted">严格以课表开始、结束时间为边界；以下配置全校统一生效</div></div></div><div class="card-body">${windowFields}</div></section>
+        <section class="card rule-section" id="rule-classroom"><div class="card-header"><div><div class="card-title">课堂整体</div><div class="muted">课堂类型是独立结果指标，不计入业务异常统计</div></div></div><div class="card-body"><div class="rule-row${classroomTypeEnabled?'':' is-disabled'}"><div><div class="rule-name">课堂类型</div><div class="rule-desc">识别整堂课堂属于讲授课或练习课</div><small class="rule-profile-line">整堂课堂 · 课表学科与课堂画面</small></div><div class="rule-definition-summary"><span>当前定义</span><strong>讲授课 / 练习课</strong></div><label><input class="switch classroom-type-enabled" type="checkbox" ${classroomTypeEnabled?'checked':''} ${readOnly?'disabled':''}/> ${classroomTypeEnabled?'已启用':'已停用'}</label><span class="rule-setting-note">独立结果</span></div></div></section>
         ${groups.map((group)=>ruleTypeSection(group,draft,readOnly)).join('')}
         ${readOnly?'':`<div class="rule-footer${hasChanges?' is-sticky':''}"><button class="btn" id="discard-rules" ${hasChanges?'':'disabled'}>恢复当前规则</button><button class="btn primary" id="save-rules" ${hasChanges?'':'disabled'}>保存巡课规则</button></div>`}
       </div></div>
@@ -1951,6 +2026,7 @@
     if(readOnly)return;
     const updateDirty=()=>updateRuleDirtyStatus(schoolId,draft);
     document.querySelectorAll('.rule-type').forEach((el)=>el.addEventListener('change',()=>{draft.enabledTypes[el.value]=el.checked;renderApp();}));
+    document.querySelector('.classroom-type-enabled')?.addEventListener('change',(event)=>{draft.classroomTypeEnabled=event.target.checked;renderApp();});
     document.querySelectorAll('.rule-window-input').forEach((el)=>el.addEventListener('input',()=>{
       const error=ruleWindowError(el.value);
       draft[el.dataset.window]=error?el.value:Number(el.value);
@@ -2008,6 +2084,7 @@
     [['preClassMinutes','课前分析时长'],['postClassMinutes','课后分析时长']].forEach(([key,label])=>{
       if((current[key]??10)!==(draft[key]??10))items.push(`${label}：${current[key]??10} 分钟 → ${draft[key]??10} 分钟`);
     });
+    if ((current.classroomTypeEnabled !== false) !== (draft.classroomTypeEnabled !== false)) items.push(`课堂类型：${current.classroomTypeEnabled === false ? '已停用' : '已启用'} → ${draft.classroomTypeEnabled === false ? '已停用' : '已启用'}`);
     return items;
   }
 

@@ -32,6 +32,9 @@
       { id: 'non_mandarin_ratio', label: '非普通话占比', operatorLabel: '超过', defaultValue: 20, unit: '%', min: 1, max: 100, help: '课堂有效语音中非普通话内容占比' },
       { id: 'continuous_minutes', label: '连续非普通话', operatorLabel: '超过', defaultValue: 3, unit: '分钟', min: 1, max: 30, help: '单次连续使用非普通话的时长' }
     ] },
+    { id: 'teacher_frequent_exit', category: 'teacher', label: '教师频繁出入教室', ruleLabel: '单节课堂出入次数达到 2 次即触发', defaultSeverity: 'important', criteria: [
+      { id: 'exit_count', label: '出入次数', operatorLabel: '达到', defaultValue: 2, unit: '次', min: 1, max: 20, help: '单节课堂教师离开并返回教学区域的次数' }
+    ] },
     { id: 'student_discipline', category: 'student_class', label: '纪律情况', ruleLabel: '交头接耳、随意走动分别判定，任一命中即触发', defaultSeverity: 'normal', criteria: [
       { id: 'whisper_count', label: '交头接耳', operatorLabel: '达到', defaultValue: 3, unit: '次', min: 1, max: 30, help: '课堂内识别到交头接耳行为' },
       { id: 'leave_seat_seconds', label: '随意走动', operatorLabel: '持续超过', defaultValue: 30, unit: '秒', min: 5, max: 600, step: 5, help: '未获允许离开座位并持续走动' }
@@ -41,7 +44,7 @@
       { id: 'late_students', label: '学生迟到', operatorLabel: '达到', defaultValue: 3, unit: '人', min: 1, max: 50, help: '超过上课时间进入教室的学生人数' },
       { id: 'early_leave_students', label: '学生早退', operatorLabel: '达到', defaultValue: 3, unit: '人', min: 1, max: 50, help: '早于下课时间离开教室的学生人数' }
     ] },
-    { id: 'student_participation', category: 'student_class', label: '学生参与度低', ruleLabel: '分值、持续时长分别判定，任一命中即触发', defaultSeverity: 'normal', criteria: [
+    { id: 'student_participation', category: 'student_class', label: '学生参与度', ruleLabel: '参与度得分低于学校定义且持续达到时长即触发', defaultSeverity: 'normal', criteria: [
       { id: 'score', label: '参与度得分', operatorLabel: '低于', defaultValue: 60, unit: '分', min: 1, max: 100, help: '综合举手、发言、起立和书写等事件计算' },
       { id: 'low_minutes', label: '低参与状态', operatorLabel: '持续超过', defaultValue: 10, unit: '分钟', min: 1, max: 60, help: '参与度持续低于设定分值' }
     ] },
@@ -61,7 +64,7 @@
       { id: 'people_count', label: '涉及人数', operatorLabel: '达到', defaultValue: 2, unit: '人', min: 2, max: 20, help: '课间疑似参与打斗的学生人数' },
       { id: 'continuous_seconds', label: '行为持续', operatorLabel: '超过', defaultValue: 5, unit: '秒', min: 1, max: 300, help: '疑似打斗行为连续持续的时长' }
     ] },
-    { id: 'chasing', category: 'student_break', label: '学生追逐打闹', ruleLabel: '人数、持续时长分别判定，任一命中即触发', defaultSeverity: 'important', criteria: [
+    { id: 'chasing', category: 'student_break', label: '学生追逐', ruleLabel: '人数、持续时长分别判定，任一命中即触发', defaultSeverity: 'important', criteria: [
       { id: 'people_count', label: '涉及人数', operatorLabel: '达到', defaultValue: 2, unit: '人', min: 2, max: 50, help: '课间参与追逐或打闹的学生人数' },
       { id: 'continuous_seconds', label: '行为持续', operatorLabel: '超过', defaultValue: 20, unit: '秒', min: 5, max: 600, step: 5, help: '追逐或打闹行为连续持续的时长' }
     ] }
@@ -75,6 +78,7 @@
     teacher_attire: { applicableScene: '课堂中', signalSource: '教师全景', observationWindow: '教师可见且站立的有效画面', aggregation: '同一课堂同类着装只计一次', unavailablePolicy: '下半身不可见或遮挡时不输出结论', evidenceRequirement: '保留可辨识着装的最短必要片段', confidencePolicy: '画面质量和人体关键点均满足门槛才判断', governanceNote: '是否启用由学校制度和合规评审决定，默认不应作为教师能力评价。' },
     teacher_sitting: { applicableScene: '课堂中', signalSource: '教师全景', observationWindow: '整节课堂有效教学时段', aggregation: '累计就坐与累计站立分别汇总', unavailablePolicy: '教师持续离开画面时标记无结论', evidenceRequirement: '保留状态变化时间点并支持整段回看', confidencePolicy: '有效跟踪时长达到课堂时长 80% 才输出' },
     teacher_mandarin: { applicableScene: '课堂中', signalSource: '课堂音频', observationWindow: '有效教师语音片段', aggregation: '计算非普通话占比和最长连续时长', unavailablePolicy: '无音频、噪声过大或教师声纹不可分离时不输出结论', evidenceRequirement: '保留音频时间点与脱敏文本片段', confidencePolicy: '有效语音时长达到课堂时长 60% 才输出', governanceNote: '方言课程、双语课程及特殊教学场景应支持停用或排除。' },
+    teacher_frequent_exit: { applicableScene: '课堂中', signalSource: '教师全景 + 人脸识别', observationWindow: '整节课堂', aggregation: '按单节课堂统计教师出入次数', unavailablePolicy: '教师身份或出入口区域不可辨识时不输出结论', evidenceRequirement: '保留每次出入时间和前后回看片段', confidencePolicy: '同一教师身份连续跟踪后再累计次数' },
     student_discipline: { applicableScene: '课堂中', signalSource: '学生全景', observationWindow: '整节课堂', aggregation: '交头接耳计次，随意走动按连续时长', unavailablePolicy: '学生画面覆盖不足时不输出结论', evidenceRequirement: '保留事件位置、时间与前后片段', confidencePolicy: '人数和行为轨迹同时满足门槛才生成线索' },
     class_count: { applicableScene: '课堂中及课堂边界', signalSource: '学生全景 + 班级应到名单', observationWindow: '开课后 5 分钟、课堂中与下课前 5 分钟', aggregation: '人数偏差、迟到人数和早退人数分别统计', unavailablePolicy: '应到人数缺失或画面无法覆盖全班时不输出结论', evidenceRequirement: '保留人数统计时点与出入画面片段', confidencePolicy: '稳定人数统计连续满足 30 秒后输出' },
     student_participation: { applicableScene: '课堂中', signalSource: '学生全景 + 课堂事件', observationWindow: '按 5 分钟窗口连续计算', aggregation: '综合举手、发言、起立和书写事件形成趋势', unavailablePolicy: '有效学生覆盖低于 70% 时标记无结论', evidenceRequirement: '保留低参与窗口及趋势数据', confidencePolicy: '仅表达课堂状态，不作为学生或教师能力评分' },
@@ -374,6 +378,7 @@
         enabledRooms: schoolRooms.map((r) => r.id),
         preClassMinutes: 10,
         postClassMinutes: 10,
+        classroomTypeEnabled: true,
         enabledTypes: anomalyTypes.reduce((acc, t) => { acc[t.id] = t.defaultEnabled !== false; return acc; }, {}),
         thresholds: anomalyTypes.reduce((acc, t) => { acc[t.id] = t.criteria?.[0]?.defaultValue ?? null; return acc; }, {}),
         criteria: anomalyTypes.reduce((acc, t) => {
@@ -532,8 +537,26 @@
     }
     for (const rule of Object.values(database.rules || {})) {
       rule.preClassMinutes ??= 10; rule.postClassMinutes ??= 10;
+      rule.classroomTypeEnabled ??= true;
       rule.dictionaryVersion ??= 'V1.0-r13';
+      rule.enabledTypes ||= {};
+      rule.criteria ||= {};
+      anomalyTypes.forEach((metric) => {
+        if (rule.enabledTypes[metric.id] === undefined) rule.enabledTypes[metric.id] = metric.defaultEnabled !== false;
+        rule.criteria[metric.id] ||= Object.fromEntries((metric.criteria || []).map((criterion) => [criterion.id, criterion.defaultValue]));
+      });
     }
+    for (const task of database.tasks || []) {
+      task.ruleSnapshot ||= {};
+      task.ruleSnapshot.classroomTypeEnabled ??= true;
+      task.ruleSnapshot.enabledTypes ||= {};
+      task.ruleSnapshot.criteria ||= {};
+      anomalyTypes.forEach((metric) => {
+        if (task.ruleSnapshot.enabledTypes[metric.id] === undefined) task.ruleSnapshot.enabledTypes[metric.id] = metric.defaultEnabled !== false;
+        task.ruleSnapshot.criteria[metric.id] ||= Object.fromEntries((metric.criteria || []).map((criterion) => [criterion.id, criterion.defaultValue]));
+      });
+    }
+    database.anomalyTypes = anomalyTypes;
     (database.clues || []).forEach((result, index) => {
       if (!classroomTypes.includes(result.classroomType)) result.classroomType = classroomTypes[index % classroomTypes.length];
     });

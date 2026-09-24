@@ -8,10 +8,11 @@
     if (active) active.destroy();
     const { root, state, bounds, clock, available, onFailure } = options;
     const videos = [...root.querySelectorAll('video[data-camera]')];
+    const masterControl = root.querySelector('[data-master-player]');
     const seekControl = root.querySelector('[data-player-progress]');
     const notice = root.querySelector('[data-player-notice]');
     const disposers = [];
-    let disposed = false, initialized = false;
+    let disposed = false, initialized = false, switchingSource = false;
     const failed = new Set();
     state.primary ||= 'teacher'; state.volume ??= 0.3; state.muted ??= true;
     state.second = Math.max(bounds.windowStart, Math.min(bounds.windowEnd, state.second));
@@ -30,7 +31,13 @@
         pane.style.gridRow = camera === state.primary ? '1 / 3' : String(secondary.indexOf(camera) + 1);
         pane.querySelector('[data-player-primary]')?.setAttribute('aria-pressed', String(camera === state.primary));
       });
-      videos.forEach(video => { video.muted = state.muted || video.dataset.camera !== state.primary || !usable(video); video.volume = state.volume; });
+      videos.forEach(video => { video.muted = true; video.volume = state.volume; });
+      if (masterControl) {
+        if (masterControl.controls !== hasPicture) masterControl.controls = hasPicture;
+        if (Math.abs(masterControl.volume - state.volume) > 0.001) masterControl.volume = state.volume;
+        const shouldMute = state.muted || !hasPicture;
+        if (masterControl.muted !== shouldMute) masterControl.muted = shouldMute;
+      }
       root.querySelectorAll('[data-player-time]').forEach(item => { item.textContent = clock(state.second); });
       if (seekControl && document.activeElement !== seekControl) seekControl.value = Math.floor(state.second);
       const play = root.querySelector('[data-player-toggle]');
@@ -46,12 +53,11 @@
       if (!hasPicture) {
         state.playing = false; videos.forEach(video => video.pause());
         if (play) { play.textContent = '播放'; play.setAttribute('aria-label','播放视频'); }
-        notice.textContent = seekControl?.disabled
+        if (notice) notice.textContent = seekControl?.disabled
           ? '三路视频均不可用，回看已停用；分析结果继续保留。'
           : '当前时段三路画面不可用，分析结果继续保留；可拖动进度查看其他可用时段。';
       }
-      else if (failed.size) notice.textContent = '部分画面加载失败，已保留原位置；其他可用画面可继续查看。';
-      else notice.textContent = state.muted ? '当前静音；开启后仅主画面播放演示提示音。' : '当前仅主画面播放演示提示音，不是课堂原声。';
+      else if (failed.size && notice) notice.textContent = '部分画面加载失败，已保留原位置；其他可用画面可继续查看。';
     }
     function sync() {
       if (disposed) return;
@@ -68,21 +74,29 @@
     }
     function play() {
       state.playing = true;
+      if (masterControl?.readyState >= 1 && masterControl.paused) {
+        masterControl.play().catch((error) => {
+          if (error?.name === 'AbortError' || disposed || !state.playing) return;
+          state.playing = false; videos.forEach(item => item.pause()); refresh();
+          if (notice) notice.textContent = '浏览器暂停了自动播放，请点击播放键继续。';
+        });
+      }
       videos.filter(usable).forEach(video => {
         if (video.readyState < 1) return;
         video.play().catch((error) => {
           if (error?.name === 'AbortError') return;
           if (disposed || !state.playing) return;
           state.playing = false; videos.forEach(item => item.pause()); refresh();
-          notice.textContent = '浏览器暂停了自动播放，请点击“播放”继续。';
+          if (notice) notice.textContent = '浏览器暂停了自动播放，请点击播放键继续。';
         });
       });
       refresh();
     }
-    function pause() { state.playing = false; videos.forEach(video => video.pause()); refresh(); }
+    function pause() { state.playing = false; masterControl?.pause(); videos.forEach(video => video.pause()); refresh(); }
     function seek(second, autoPlay = true) {
       state.second = Math.max(bounds.windowStart, Math.min(bounds.windowEnd, Number(second)));
       initialized = false;
+      if (masterControl?.readyState >= 1) masterControl.currentTime = mediaTime(state.second);
       videos.forEach(video => { if (video.readyState >= 1) video.currentTime = mediaTime(state.second); });
       initialized = true;
       if (autoPlay) play(); else pause();
@@ -94,12 +108,47 @@
       });
       on(video, 'error', () => { failed.add(video.dataset.camera); onFailure(video.dataset.camera); refresh(); });
       on(video, 'timeupdate', () => { if (video === leader()) sync(); });
-      on(video, 'waiting', () => { notice.textContent = '画面缓冲中，正在保持三路定位一致…'; });
+      on(video, 'waiting', () => { if (notice) notice.textContent = '画面缓冲中，正在保持三路定位一致…'; });
       if (video.readyState >= 1) { video.currentTime = mediaTime(state.second); initialized = true; }
     });
     root.querySelectorAll('[data-player-primary]').forEach(button => on(button, 'click', () => {
-      state.primary = button.dataset.playerPrimary; refresh();
+      state.primary = button.dataset.playerPrimary;
+      if (masterControl && button.dataset.playerSource && masterControl.getAttribute('src') !== button.dataset.playerSource) {
+        const resume = state.playing;
+        switchingSource = true;
+        masterControl.setAttribute('src', button.dataset.playerSource);
+        masterControl.dataset.playerPrimarySource = state.primary;
+        masterControl.load();
+        state.playing = resume;
+      }
+      refresh();
     }));
+    if (masterControl) {
+      on(masterControl, 'loadedmetadata', () => {
+        masterControl.currentTime = mediaTime(state.second);
+        initialized = true;
+        switchingSource = false;
+        refresh();
+        if (state.playing) play();
+      });
+      on(masterControl, 'play', () => { if (!disposed) { state.playing = true; videos.filter(usable).forEach(video => video.readyState >= 1 && video.play().catch(() => {})); refresh(); } });
+      on(masterControl, 'pause', () => { if (!disposed && !switchingSource && state.playing) { state.playing = false; videos.forEach(video => video.pause()); refresh(); } });
+      on(masterControl, 'seeking', () => {
+        const requested = masterControl.currentTime + MEDIA_ORIGIN_SECOND;
+        state.second = Math.max(bounds.windowStart, Math.min(bounds.windowEnd, requested));
+        if (Math.abs(requested - state.second) > 0.04) masterControl.currentTime = mediaTime(state.second);
+        videos.forEach(video => { if (video.readyState >= 1) video.currentTime = mediaTime(state.second); });
+        refresh();
+      });
+      on(masterControl, 'timeupdate', () => {
+        if (!masterControl.seeking) {
+          state.second = Math.max(bounds.windowStart, Math.min(bounds.windowEnd, masterControl.currentTime + MEDIA_ORIGIN_SECOND));
+          sync();
+        }
+      });
+      on(masterControl, 'volumechange', () => { state.volume = masterControl.volume; state.muted = masterControl.muted; });
+      if (masterControl.readyState >= 1) masterControl.currentTime = mediaTime(state.second);
+    }
     const playButton = root.querySelector('[data-player-toggle]');
     if (playButton) on(playButton, 'click', () => state.playing ? pause() : play());
     const sound = root.querySelector('[data-player-sound]');
@@ -116,7 +165,7 @@
     refresh(); if (state.playing) play();
     active = {
       seek, pause,
-      destroy() { if (disposed) return; sync(); disposed = true; clearInterval(timer); disposers.forEach(dispose => dispose()); videos.forEach(video => video.pause()); active = null; }
+      destroy() { if (disposed) return; sync(); disposed = true; clearInterval(timer); disposers.forEach(dispose => dispose()); masterControl?.pause(); videos.forEach(video => video.pause()); active = null; }
     };
     return active;
   }
