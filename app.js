@@ -10,6 +10,7 @@
   let db = loadDB();
   const ui = {
     role: 'school',
+    liveStage: 'all',
     schoolId: 's1',
     dashboardTab: 'pre',
     dashboardDays: 30,
@@ -114,6 +115,8 @@
     ui.anomalyEditor = {};
     ui.activeAnomaly = {};
     ui.detailPlayback = {};
+    ui.liveModule?.reset();
+    ui.liveStage = 'all';
     scheduleExportProgress();
     return true;
   }
@@ -364,7 +367,7 @@
 
   function formalAnomalies(items) {
     return items.flatMap((c) => c.anomalies.map((a) => ({ ...a, clueId: c.id, sessionId: c.sessionId })))
-      .filter((a) => a.result === 'formal' && !a.deleted);
+      .filter((a) => a.result === 'formal' && !a.deleted && seed.metricSupported(a.typeId, session(a.sessionId)));
   }
 
   function normalizedAnomalies(items) {
@@ -381,10 +384,11 @@
   }
 
   function resultState(clueItem, anomalies) {
-    const current = normalizedAnomalies(anomalies || clueItem.anomalies);
-    const baseline = normalizedAnomalies(clueItem.aiBaseline || []);
+    const ss = session(clueItem.sessionId);
+    const current = normalizedAnomalies(anomalies || clueItem.anomalies).filter(a => seed.metricSupported(a.typeId, ss));
+    const baseline = normalizedAnomalies(clueItem.aiBaseline || []).filter(a => seed.metricSupported(a.typeId, ss));
     const sourceTask = task(clueItem.taskId);
-    const unavailableCount = (sourceTask?.failures || []).filter((item) => item.typeId && item.typeId !== 'all').length;
+    const unavailableCount = (sourceTask?.failures || []).filter((item) => item.typeId && item.typeId !== 'all' && seed.metricSupported(item.typeId, ss)).length;
     const analysisStatus = sourceTask?.status === 'failed' ? 'failed' : unavailableCount ? 'partial' : 'success';
     return {
       anomalyStatus: current.length ? 'issue' : 'none',
@@ -575,7 +579,8 @@
   }
 
   function shell(pageResult, activePage) {
-    const navItems = [
+    const supervision = activePage === 'realtime';
+    const navItems = supervision ? [['realtime', '实时巡课']] : [
       ['dashboard', '巡课看板'], ['clues', '分析结果'], ['rules', '巡课规则']
     ];
     return `<div class="shell">
@@ -583,7 +588,7 @@
         <div class="brand-area"><div class="brand-mark">三</div><div class="brand-name">三个课堂平台</div></div>
         <nav class="global-nav" aria-label="平台模块"><span class="active">首页</span><span>数据中心</span><span>名师课堂</span><span>专递课堂</span><span>名校网络课堂</span><span>教学成果</span><span>精品课</span></nav>
         <div class="top-actions">
-          <span class="demo-version-pill">演示数据 · ${escapeHtml(db.demoVersion || seed.DEMO_VERSION || 'V0.64')}</span>
+          <span class="demo-version-pill">演示数据 · V1.1 预览</span>
           <div class="role-switch"><button data-role="school" class="${ui.role === 'school' ? 'active' : ''}">校级管理员</button><button data-role="region" class="${ui.role === 'region' ? 'active' : ''}">区域管理员</button></div>
           <button class="icon-btn" title="打开演示指南" aria-label="打开演示指南" data-action="guide">${icon('help')}</button>
           <button class="icon-btn" title="恢复演示数据" aria-label="恢复演示数据" data-action="refresh">${icon('refresh')}</button>
@@ -593,7 +598,8 @@
       <aside class="sidebar">
         <div class="side-section-title">资源</div>
         ${[['录播视频','video'],['课程管理','course'],['直播活动','live'],['教研活动','research'],['互动课堂','interact'],['分组管理','groups']].map(([name, iconName]) => `<div class="side-item"><span class="side-icon">${icon(iconName)}</span>${name}</div>`).join('')}
-        <div class="side-item active"><span class="side-icon">${icon('patrol')}</span>AI 巡课</div>
+        <button class="side-item ${supervision ? 'active' : ''}" data-nav="realtime" ${supervision ? 'aria-current="page"' : ''}><span class="side-icon">${icon('live')}</span>督导巡课</button>
+        <button class="side-item ${supervision ? '' : 'active'}" data-nav="dashboard" ${!supervision ? 'aria-current="page"' : ''}><span class="side-icon">${icon('patrol')}</span>AI 巡课</button>
         <div class="side-item"><span class="side-icon">${icon('contest')}</span>赛课活动</div>
         <div class="side-item"><span class="side-icon">${icon('feedback')}</span>AI 课堂反馈</div>
         <hr class="side-divider" />
@@ -627,14 +633,16 @@
   }
 
   function showDemoGuide() {
-    const body = `<div class="demo-guide-intro"><span class="demo-version-pill">${escapeHtml(db.demoVersion || seed.DEMO_VERSION || 'V0.64')}</span><div><strong>AI 巡课完整演示路径</strong><p>全部姓名、课堂和识别结果均为虚构演示数据；页面修改仅保存在当前浏览器。</p></div></div>
+    const body = `<div class="demo-guide-intro"><span class="demo-version-pill">V1.1 · 2026-11-23</span><div><strong>AI 巡课评审演示</strong><p>沿用原 V0.65 界面及课后分析能力。姓名、课堂和识别结果均为虚构演示数据。</p><p><a href="https://cvte.feishu.cn/docx/VHhVdh7LJoZ5fnxOgMbctqedn4b" target="_blank" rel="noopener noreferrer">查看对应 V1.1 PRD（评审稿）</a></p></div></div>
       <ol class="demo-story-list">
+        <li><strong>实时巡视课堂</strong><span>从左侧“督导巡课”进入“实时巡课”，按学校或教室浏览视频，查看出勤率、开课至今平均抬头率与已发生异常；教师早退、学生早退仅用于课后分析。</span></li>
         <li><strong>查看总体情况</strong><span>在巡课看板查看核心数据、趋势、问题分布、排名和最新结果。</span></li>
         <li><strong>查看分析证据</strong><span>进入分析结果，按异常时间定位三画面课堂视频。</span></li>
         <li><strong>修正当前结果</strong><span>修改或删除异常项，保存后同步刷新统计。</span></li>
         <li><strong>维护学校规则</strong><span>调整指标启停、观测点阈值和课前课后分析时长。</span></li>
       </ol>
-      <div class="demo-guide-note"><strong>状态边界</strong><span>分析异常和视频不可用均会明确展示，不会被包装为正常结论。</span></div>
+      <div class="demo-guide-note"><strong>状态边界</strong><span>实时数据为内存演示，刷新后重置；底部场景按钮仅模拟下课及报告形成。课后直接复用已有 AI 分析详情。分析异常和视频不可用不作为正常结论；视频素材非真实直播，声音非教学原声。</span></div>
+      <div class="demo-guide-note"><strong>评审边界</strong><span>实时数值精度、更新频率、跨阶段高级筛选和状态字段映射仍以 PRD 待确认项为准，本页示例不是生产参数。其余督导巡课页面尚未迁入此 Demo。</span></div>
       <div class="drawer-actions"><button class="btn" data-drawer-close-action>关闭</button><button class="btn primary" id="guide-start">从看板开始</button></div>`;
     showDrawer('演示指南', body);
     portal.querySelector('[data-drawer-close-action]')?.addEventListener('click', closePortal);
@@ -688,8 +696,8 @@
   function sessionMatchesRuleScope(ss, category, typeIds) {
     const enabledTypes = ruleSnapshotForSession(ss.id).enabledTypes || {};
     const selectedTypes = selectedValues(typeIds);
-    if (selectedTypes.length) return selectedTypes.some((id) => enabledTypes[id] === true && categoryMatches(type(id)?.category, category));
-    if (category !== 'all') return db.anomalyTypes.some((item) => categoryMatches(item.category, category) && enabledTypes[item.id] === true);
+    if (selectedTypes.length) return selectedTypes.some((id) => enabledTypes[id] === true && seed.metricSupported(id, ss) && categoryMatches(type(id)?.category, category));
+    if (category !== 'all') return db.anomalyTypes.some((item) => categoryMatches(item.category, category) && enabledTypes[item.id] === true && seed.metricSupported(item.id, ss));
     return true;
   }
 
@@ -750,7 +758,7 @@
     const videoSessions = sessions.filter(sessionHasAvailableVideo);
     const sessionIds = new Set(sessions.map((s) => s.id));
     const clues = db.clues.filter((c) => sessionIds.has(c.sessionId));
-    const allScopedAnomalies = clues.flatMap((c) => c.anomalies.filter((a) => !a.deleted).map((a) => ({ ...a, clueId: c.id, sessionId: c.sessionId })));
+    const allScopedAnomalies = clues.flatMap((c) => c.anomalies.filter((a) => !a.deleted && seed.metricSupported(a.typeId, session(c.sessionId))).map((a) => ({ ...a, clueId: c.id, sessionId: c.sessionId })));
     const anomalies = allScopedAnomalies;
     const abnormalSessionIds = new Set(anomalies.map((item) => item.sessionId));
     const abnormalClassrooms = clues.filter((item) => abnormalSessionIds.has(item.sessionId));
@@ -769,8 +777,8 @@
     });
     const typeDistribution = Object.entries(typeCounts).sort((a,b) => b[1]-a[1]).map(([id,value]) => ({ label: type(id)?.label || id, value }));
     const categoryDistribution = Object.entries(categoryCounts).sort((a,b) => b[1]-a[1]).map(([id,value]) => ({ label: db.categoryGroups[id]?.label || id, value }));
-    const classroomTypeCounts = { '授课': 0, '练习课': 0 };
-    completed.forEach((item) => { classroomTypeCounts[item.classroomType === '授课' ? '授课' : '练习课'] += 1; });
+    const classroomTypeCounts = Object.fromEntries(seed.classroomTypes.map(label => [label, 0]));
+    completed.forEach((item) => { const label = reportClassroomType(item); if (classroomTypeCounts[label] !== undefined) classroomTypeCounts[label] += 1; });
     const classroomTypeDistribution = Object.entries(classroomTypeCounts).map(([label, value]) => ({ label, value }));
     const teacherRanks = rankEntities(anomalies, 'teacher');
     const classRanks = rankEntities(anomalies, 'class');
@@ -921,8 +929,8 @@
     const analysisStatusFilter = f.analysisStatus || (f.completeness === 'partial' ? 'partial' : f.completeness === 'complete' ? 'success' : 'all');
     items = items.filter((c) => {
       const ss = session(c.sessionId);
-      const activeAnomalies = c.anomalies.filter((item) => !item.deleted);
-      const analysisFailures = (task(c.taskId)?.failures || []).filter((item) => item.typeId && item.typeId !== 'all');
+      const activeAnomalies = c.anomalies.filter((item) => !item.deleted && seed.metricSupported(item.typeId, ss));
+      const analysisFailures = (task(c.taskId)?.failures || []).filter((item) => item.typeId && item.typeId !== 'all' && seed.metricSupported(item.typeId, ss));
       const anomalyPeople = unique(activeAnomalies.map((a) => a.teacherId));
       const anomalyTypes = unique(activeAnomalies.map((a) => a.typeId));
       const state = resultState(c);
@@ -932,7 +940,7 @@
         && (!selectedValues(f.teacherIds).length || selectedValues(f.teacherIds).some((id) => ss.teacherId === id || anomalyPeople.includes(id)))
         && includesSelected(f.classIds, ss.classId)
         && includesSelected(f.subjects, ss.subject)
-        && includesSelected(f.classroomTypes, c.classroomType)
+        && includesSelected(f.classroomTypes, reportClassroomType(c))
         && (selectedAnalysisScene === 'all' || activeAnomalies.some((item) => analysisSceneMatches(item.typeId, selectedAnalysisScene)) || analysisFailures.some((item) => analysisSceneMatches(item.typeId, selectedAnalysisScene)))
         && (f.dashboardResultScope === 'formed'
           ? sessionMatchesRuleScope(ss, f.category, f.typeIds)
@@ -943,7 +951,11 @@
         && inDateRange(ss.startAt, f.days, f.rangeStart, f.rangeEnd)
         && (!f.keyword || keywordText.toLowerCase().includes(f.keyword.toLowerCase()));
     });
-    items.sort((a,b) => new Date(session(b.sessionId).startAt) - new Date(session(a.sessionId).startAt));
+    if (window.AIPCLive) {
+      if (ui.liveStage === 'live') items = [];
+      items.push(...liveModule().matchedRows(f, filterSchoolIds));
+    }
+    items.sort((a,b) => new Date(b.live ? b.ss.startAt : session(b.sessionId).startAt) - new Date(a.live ? a.ss.startAt : session(a.sessionId).startAt));
     const total = items.length;
     const pages = Math.max(1, Math.ceil(total / ui.cluePageSize));
     if (ui.cluePage > pages) ui.cluePage = pages;
@@ -958,6 +970,7 @@
     const html = `<section class="page-body">
       <div class="page-header"><div class="result-title-row"><h1 class="page-title">分析结果</h1><span class="result-count-inline">${total}</span></div><div class="page-actions"><button class="btn" id="export-results">导出</button><button class="btn" id="export-records">导出记录</button></div></div>
       <div class="filter-toolbar">
+        <select class="control" id="clue-stage" aria-label="课堂阶段">${option('all','全部课堂',ui.liveStage)}${option('live','实时课堂',ui.liveStage)}${option('post','课后课堂',ui.liveStage)}</select>
         ${ui.role === 'region' ? `<select class="control" id="clue-quick-school">${option('all','全部学校',selectedValues(f.schoolIds).length===1?f.schoolIds[0]:'all')}${scopedSchools.map((s)=>option(s.id,s.name,selectedValues(f.schoolIds).length===1?f.schoolIds[0]:'all')).join('')}</select>` : ''}
         ${dateRangeControl('clues', f.days, f.rangeStart, f.rangeEnd)}
         <select class="control" id="clue-classroom-type">${classroomTypeOptions(f.classroomTypes)}</select>
@@ -969,8 +982,8 @@
         <div class="search result-search"><input class="control" id="clue-keyword" value="${escapeHtml(f.keyword)}" placeholder="搜索教师、班级或教室" /></div>
       </div>
       ${f.dashboardResultScope === 'formed' ? '<div class="read-only-banner">来自看板“分析课堂数”：按课堂规则启用范围展示，包含无异常和部分分析异常的课堂。</div>' : f.dashboardResultScope === 'abnormal-items' ? '<div class="read-only-banner">来自看板“异常个数”：列表按课堂去重，一节课堂可能包含多项异常。</div>' : ''}
-      ${pageItems.length ? `<div class="table-wrap"><table class="analysis-result-table"><thead><tr><th>课堂时间</th>${ui.role==='region'?'<th>学校</th>':''}<th>教师 / 学科</th><th>班级 / 教室</th><th>课堂类型</th><th>异常状态</th><th>分析状态</th><th>分析结果</th><th>操作</th></tr></thead><tbody>
-        ${pageItems.map((c) => clueRow(c)).join('')}</tbody></table></div>` : '<div class="card empty-state"><div class="empty-icon">□</div><div>当前筛选条件下暂无分析结果</div></div>'}
+      ${pageItems.length ? `<div class="table-wrap"><table class="analysis-result-table rt-result-table"><thead><tr><th>课堂时间</th>${ui.role==='region'?'<th>学校</th>':''}<th>教师 / 学科</th><th>班级 / 教室</th><th>课堂类型</th><th>出勤率</th><th title="课中：开课至今平均值；课后：整堂平均值">抬头率</th><th>异常状态</th><th>分析状态</th><th>分析结果</th><th>操作</th></tr></thead><tbody>
+        ${pageItems.map((c) => clueRow(c, true)).join('')}</tbody></table></div>` : '<div class="card empty-state"><div class="empty-icon">□</div><div>当前筛选条件下暂无分析结果</div></div>'}
       <div class="pagination"><span class="result-count">共 ${total} 条</span><select class="control" id="clue-page-size">${[20,50,100].map((size)=>option(String(size),`${size} 条/页`,String(ui.cluePageSize))).join('')}</select><button class="page-btn" aria-label="上一页" title="上一页" data-page="${ui.cluePage-1}" ${ui.cluePage===1?'disabled':''}>‹</button>${Array.from({length:pages},(_,i)=>`<button class="page-btn ${ui.cluePage===i+1?'active':''}" aria-label="第 ${i+1} 页" ${ui.cluePage===i+1?'aria-current="page"':''} data-page="${i+1}">${i+1}</button>`).join('')}<button class="page-btn" aria-label="下一页" title="下一页" data-page="${ui.cluePage+1}" ${ui.cluePage===pages?'disabled':''}>›</button></div>
     </section>`;
     return { html, setup: () => {
@@ -988,14 +1001,16 @@
         ui.clueFilters.dashboardResultScope='';
       });
       updateQuickFilter('clue-anomaly-status', (value) => { ui.clueFilters.anomalyStatus=value; });
+      updateQuickFilter('clue-stage', value => { ui.liveStage = value; });
       updateQuickFilter('clue-analysis-status', (value) => { ui.clueFilters.analysisStatus=value; ui.clueFilters.completeness=value === 'success' ? 'complete' : value === 'partial' ? 'partial' : 'all'; });
       document.getElementById('clue-page-size')?.addEventListener('change',(event)=>{ui.cluePageSize=Number(event.target.value);ui.cluePage=1;renderApp();});
-      document.getElementById('export-results')?.addEventListener('click',()=>createExportRecord(items));
+      document.getElementById('export-results')?.addEventListener('click',()=>{ const reports = items.filter(item => !item.live); if (!reports.length) { toast('当前筛选下没有可导出的课后结果', 'warning'); return; } createExportRecord(reports); });
       document.getElementById('export-records')?.addEventListener('click',showExportRecordsDrawer);
       document.getElementById('open-clue-filters').addEventListener('click', () => showClueFilterDrawer({ f, scopedSchools, availableRooms, availablePeople, availableClasses, availableSubjects }));
       document.querySelectorAll('[data-clue-row]').forEach((el)=>el.addEventListener('click',(event)=>{ if(!event.target.closest('button')) navigate(`clues/${el.dataset.clueRow}`); }));
       document.querySelectorAll('[data-clue-open]').forEach((el)=>el.addEventListener('click',(event)=>{ event.stopPropagation(); navigate(`clues/${el.dataset.clueOpen}`); }));
       document.querySelectorAll('[data-page]').forEach((el)=>el.addEventListener('click',()=>{ const p=Number(el.dataset.page); if(p>=1&&p<=pages){ui.cluePage=p;renderApp();} }));
+      if (window.AIPCLive) liveModule().bind();
     }};
   }
 
@@ -1036,8 +1051,9 @@
   }
 
   function analysisResultData(c) {
-    const labels = unique(c.anomalies.filter((item)=>!item.deleted).map((item)=>type(item.typeId)?.label || '异常项'));
-    const failures = (task(c.taskId)?.failures || []).filter((item)=>item.typeId && item.typeId!=='all');
+    const ss = session(c.sessionId);
+    const labels = unique(c.anomalies.filter((item)=>!item.deleted && seed.metricSupported(item.typeId, ss)).map((item)=>type(item.typeId)?.label || '异常项'));
+    const failures = (task(c.taskId)?.failures || []).filter((item)=>item.typeId && item.typeId!=='all' && seed.metricSupported(item.typeId, ss));
     return { labels, failures };
   }
 
@@ -1052,15 +1068,49 @@
     return `<div class="analysis-result-summary">${issueMarkup}${failureMarkup}</div>`;
   }
 
-  function clueRow(c) {
+  function postLessonMetrics(source) {
+    const ss = session(source.sessionId);
+    const sourceTask = task(source.taskId);
+    const snapshot = sourceTask?.ruleSnapshot || db.rules[ss.schoolId];
+    const insight = lessonInsightData(source, source, ss);
+    function result(typeId, value, title) {
+      if (!seed.metricSupported(typeId, ss)) return { text: '—', title: '' };
+      if (snapshot?.enabledTypes?.[typeId] === false) return { text: '—', title: '本课堂未启用该指标' };
+      const failure = sourceTask?.failures?.find(f => f.typeId === typeId || f.typeId === 'all');
+      if (failure || sourceTask?.status === 'failed') return { text: '分析异常', title: failure?.reason || '该指标分析失败' };
+      if (['waiting','processing','analyzing'].includes(sourceTask?.status)) return { text: '分析中', title: '课后指标尚未完成，不使用实时值补位' };
+      return { text: Number.isFinite(value) ? value.toFixed(1) + '%' : '—', title };
+    }
+    // 课后演示人数独立于实时 max，缺省正常样例沿用详情中的应到／实到人数。
+    const expected = Number(klass(ss.classId)?.expected || 0);
+    const attendance = source.postMetrics?.attendance;
+    const maximum = attendance?.maxStudents ?? expected;
+    const denominator = attendance?.expectedStudents ?? expected;
+    const average = insight.participationValues.reduce((sum, n) => sum + n, 0) / insight.participationValues.length;
+    return {
+      attendance: result('class_count', denominator > 0 && Number.isFinite(maximum) ? Math.min(100, maximum / denominator * 100) : NaN, '课后整堂最高识别人数／应到人数 · 演示数据'),
+      head: result('student_participation', Math.round(average), '课后整堂平均抬头率，与详情曲线均值一致 · 演示数据')
+    };
+  }
+
+  function reportClassroomType(c) {
+    const ss = session(c.sessionId);
+    if (!seed.metricSupported('classroom_type', ss) || ruleSnapshotForSession(ss.id).classroomTypeEnabled === false) return '';
+    return seed.classroomTypeLabel(c.classroomType);
+  }
+
+  function clueRow(c, liveColumns = false) {
+    if (c.live) return liveModule().row(c);
     const ss=session(c.sessionId); const state=resultState(c);
-    const classroomTypeLabel = c.classroomType === '授课' ? '授课' : '全堂练习/考试';
+    const postMetrics = liveColumns ? postLessonMetrics(c) : null;
+    const classroomTypeLabel = reportClassroomType(c) || '—';
     return `<tr class="clickable" data-clue-row="${c.id}">
       <td class="class-time-cell" title="${fmtDate(ss.startAt)}"><span>${fmtDate(ss.startAt,false)}</span><small>${fmtDate(ss.startAt).slice(11)}</small></td>
       ${ui.role==='region'?`<td title="${escapeHtml(school(ss.schoolId).name)}">${escapeHtml(school(ss.schoolId).name)}</td>`:''}
       <td class="stacked-cell teacher-subject-cell" title="${escapeHtml(`${person(ss.teacherId)?.name||'—'} / ${ss.subject||'—'}`)}"><span>${escapeHtml(person(ss.teacherId)?.name||'—')}</span><small>${escapeHtml(ss.subject||'—')}</small></td>
       <td class="stacked-cell class-room-cell" title="${escapeHtml(`${klass(ss.classId)?.name||'—'} / ${room(ss.roomId)?.name||'—'}`)}"><span>${escapeHtml(klass(ss.classId)?.name||'—')}</span><small>${escapeHtml(room(ss.roomId)?.name||'—')}</small></td>
-      <td>${escapeHtml(classroomTypeLabel)}</td>
+      <td title="${escapeHtml(classroomTypeLabel)}">${escapeHtml(classroomTypeLabel)}</td>
+      ${liveColumns ? [postMetrics.attendance, postMetrics.head].map(metric => `<td title="${escapeHtml(metric.title)}">${escapeHtml(metric.text)}</td>`).join('') : ''}
       <td>${tag([state.anomalyStatus==='issue'?'有异常':'无异常',state.anomalyStatus==='issue'?'red':'green'])}</td>
       <td>${tag([state.analysisStatus==='partial'?'部分成功':state.analysisStatus==='failed'?'全部失败':'分析成功',state.analysisStatus==='success'?'blue':'orange'])}</td>
       <td>${analysisResultMarkup(c)}</td>
@@ -1074,7 +1124,7 @@
       const result = analysisResultData(c);
       return {
         课堂时间: fmtDate(ss.startAt), 学校: school(ss.schoolId)?.name || '—', 教师: person(ss.teacherId)?.name || '—', 班级: klass(ss.classId)?.name || '—',
-        教室: room(ss.roomId)?.name || '—', 学科: ss.subject || '—', 课堂类型: c.classroomType === '授课' ? '授课' : '全堂练习/考试', 异常状态: result.labels.length ? '有异常' : '无异常',
+        教室: room(ss.roomId)?.name || '—', 学科: ss.subject || '—', 课堂类型: reportClassroomType(c), 异常状态: result.labels.length ? '有异常' : '无异常',
         分析状态: result.failures.length ? '部分成功' : '分析成功',
         分析结果: [...result.labels, ...result.failures.map((item)=>`分析异常：${type(item.typeId)?.label||item.typeId}`)].join('\n') || '未发现异常'
       };
@@ -1269,24 +1319,29 @@
   function lessonInsightData(source, draft, ss) {
     const clueNo = Number(String(source.id || '').replace(/\D/g, '')) || 1;
     const participation = 76 + (clueNo * 3) % 8;
-    const participationValues = [58, 61, 66, 70, 74, participation - 1, participation - 3, participation + 2, participation];
-    const visible = draft.anomalies.filter((item) => !item.deleted);
+    const durationSeconds = Math.max(0, Number(ss.duration) * 60);
+    const participationSeconds = Array.from({length:Math.floor(durationSeconds / 300) + 1}, (_,i) => i * 300);
+    if (participationSeconds.at(-1) !== durationSeconds) participationSeconds.push(durationSeconds);
+    const pattern = [58, 61, 66, 70, 74, participation - 1, participation - 3, participation + 2, participation];
+    const participationValues = participationSeconds.map((_, i) => pattern[Math.min(pattern.length - 1, Math.round(i * (pattern.length - 1) / Math.max(1, participationSeconds.length - 1)))]);
+    const visible = draft.anomalies.filter((item) => !item.deleted && seed.metricSupported(item.typeId, ss));
     const issueTypeIds = unique(visible.map((item) => item.typeId));
     const sourceTask = task(source.taskId);
     const snapshot = sourceTask?.ruleSnapshot?.enabledTypes ? sourceTask.ruleSnapshot : db.rules[ss.schoolId];
-    const enabledTypes = db.anomalyTypes.filter((item) => snapshot?.enabledTypes?.[item.id] !== false);
+    const enabledTypes = db.anomalyTypes.filter((item) => snapshot?.enabledTypes?.[item.id] !== false && seed.metricSupported(item.id, ss));
     const unavailableReasons = Object.fromEntries((sourceTask?.failures || []).filter((item) => item.typeId && item.typeId !== 'all').map((item) => [item.typeId, item.reason]));
     const statusByType = Object.fromEntries(enabledTypes.map((item) => {
       if (issueTypeIds.includes(item.id)) return [item.id, { state: 'issue' }];
       if (unavailableReasons[item.id]) return [item.id, { state: 'unavailable', reason: unavailableReasons[item.id] }];
       return [item.id, { state: 'normal' }];
     }));
-    const classroomTypeEnabled = snapshot?.classroomTypeEnabled !== false;
+    const classroomTypeEnabled = snapshot?.classroomTypeEnabled !== false && seed.metricSupported('classroom_type', ss);
     const classroomTypeStatus = classroomTypeEnabled ? { state: source.classroomType ? 'normal' : 'unavailable', reason: source.classroomType ? '' : '无法判断课堂类型' } : { state: 'disabled' };
     const totalMetrics = enabledTypes.length + (classroomTypeEnabled ? 1 : 0);
     return {
-      participation,
+      participation: Math.round(participationValues.reduce((sum, value) => sum + value, 0) / participationValues.length),
       participationValues,
+      participationSeconds,
       visible,
       issueTypeIds,
       enabledTypes,
@@ -1325,7 +1380,7 @@
       return `<article class="portrait-domain ${stateClass}"><div class="portrait-domain-head"><div><span>${escapeHtml(group.label)}</span><strong>${state}</strong></div><button class="text-link" data-detail-action="behavior-insight" data-behavior-group="${groupId}">${groupAnomalies.length ? '查看异常' : '查看分析'}</button></div>${issueList}${statusCopy}${indicatorSummary}</article>`;
     }).join('');
     const eventTimeline = lessonEventTimeline(draft, ss, insight);
-    const classroomTypeLabel = source.classroomType === '授课' ? '讲授课' : '练习课';
+    const classroomTypeLabel = reportClassroomType(source) || '分析异常';
     return `<section class="indicator-overview behavior-portrait" aria-label="分析详情与异常时间轴"><div class="indicator-overview-heading"><div><h2>分析详情</h2></div></div>
       <p class="portrait-summary-line"><strong>分析概括：</strong>本课堂发现 <em class="is-issue">${insight.visible.length} 项异常</em>，<em class="is-normal">${insight.normalMetrics} 项指标正常</em>${insight.unavailableMetrics ? `，<em class="is-unavailable">${insight.unavailableMetrics} 项指标分析异常</em>` : ''}。</p>
       ${eventTimeline}
@@ -1334,7 +1389,9 @@
   }
 
   function participationRatePanel(source, draft, ss) {
-    const values = lessonInsightData(source, draft, ss).participationValues;
+    const insight = lessonInsightData(source, draft, ss);
+    if (!insight.enabledTypes.some(item => item.id === 'student_participation')) return '';
+    const values = insight.participationValues;
     const width = 1040;
     const height = 214;
     const left = 48;
@@ -1347,9 +1404,9 @@
     const maxScale = 100;
     const points = values.map((value, index) => ({
       value,
-      x: left + index * (chartWidth / Math.max(1, values.length - 1)),
+      x: left + insight.participationSeconds[index] / Math.max(1, ss.duration * 60) * chartWidth,
       y: top + (maxScale - value) / (maxScale - minScale) * chartHeight,
-      second: Math.round(index * (ss.duration * 60) / Math.max(1, values.length - 1))
+      second: insight.participationSeconds[index]
     }));
     const peak = points.reduce((best, point) => point.value > best.value ? point : best, points[0]);
     const trough = points.reduce((best, point) => point.value < best.value ? point : best, points[0]);
@@ -1426,17 +1483,17 @@
     return parts.join('；') || '按学校当前判定规则执行';
   }
 
-  function clueDetailPage(id) {
+  function clueDetailPage(id, presentation = {}) {
     const source = clue(id);
     if (!source) return notFoundPage('未找到该分析结果');
     const draft = source;
     const ss = session(source.sessionId);
     if (ui.role === 'school' && ss.schoolId !== ui.schoolId) return noPermissionPage();
-    const visibleAnomalies = draft.anomalies.filter((a)=>!a.deleted);
+    const visibleAnomalies = draft.anomalies.filter((a)=>!a.deleted && seed.metricSupported(a.typeId, ss));
     const requestedIndex = Math.min(ui.activeAnomaly[id] || 0, Math.max(0, draft.anomalies.length - 1));
     let activeIndex = requestedIndex;
     let anomaly = draft.anomalies[activeIndex];
-    if (!anomaly || anomaly.deleted) {
+    if (!anomaly || anomaly.deleted || !seed.metricSupported(anomaly.typeId, ss)) {
       anomaly = visibleAnomalies[0];
       activeIndex = anomaly ? draft.anomalies.indexOf(anomaly) : -1;
     }
@@ -1456,14 +1513,16 @@
     const scopeLine = ui.role==='region' ? `${escapeHtml(school(ss.schoolId).name)} · ` : '';
     const primaryCamera = cameraSources.find((camera) => camera.id === media.primary) || cameraSources[0];
     const playerMarkup = `<div class="classroom-multi-grid synchronized-grid">${cameraSources.map((camera, index) => `<div class="video-pane ${camera.id === media.primary ? 'primary-pane' : ''} ${cameraAvailable(ss,camera.id,playbackSecond)?'':'is-unavailable'}" data-camera-pane="${camera.id}">${!ss.videoDeleted && ss.videoAvailability?.[camera.id] !== false ? `<video class="evidence-video" data-camera="${camera.id}" src="${camera.src}" muted playsinline preload="auto"></video>` : ''}<div class="camera-unavailable"><strong>该画面不可用</strong><span>${ss.videoDeleted?'视频已删除，文字结果继续保留':'当前时段无可用画面'}</span></div><button class="pane-label camera-switch" data-player-primary="${camera.id}" data-player-source="${camera.src}" aria-label="切换${camera.label}为主画面">${camera.label}</button></div>`).join('')}</div>`;
-    const classroomTypeLabel = source.classroomType === '授课' ? '讲授课' : '练习课';
+    const classroomTypeLabel = reportClassroomType(source) || '分析异常';
     const classroomTypeTop = insight.classroomTypeEnabled
       ? `<span class="detail-classroom-type"><span>课堂类型</span><strong>${classroomTypeLabel}</strong></span>`
-      : '<span class="detail-classroom-type is-disabled"><span>课堂类型</span><strong>未启用</strong></span>';
+      : seed.metricSupported('classroom_type', ss) ? '<span class="detail-classroom-type is-disabled"><span>课堂类型</span><strong>未启用</strong></span>' : '';
     const readOnly = ui.role === 'region';
     const html = `<section class="page-body analysis-result-page">
+      ${presentation.heading ? presentation.heading : `
       <div class="analysis-detail-heading"><div class="detail-top"><button class="back-link" id="back-clues">← 返回分析结果</button><span class="detail-separator">/</span><strong>${fmtDate(ss.startAt,false)} ${lessonClock(ss,0)}–${lessonClock(ss,ss.duration*60)} · ${escapeHtml(ss.subject)}</strong>${readOnly ? '<span class="tag blue">区域只读</span>' : ''}</div><div class="analysis-detail-actions"><button class="btn" data-detail-action="remote-shout">远程喊话</button><button class="btn" data-detail-action="invite-review">邀请点评</button><button class="btn" data-detail-action="text-review">文字点评</button><button class="btn" data-detail-action="rubric-review">评课表</button><button class="btn ${readOnly ? '' : 'primary'}" data-detail-action="management">${readOnly ? '查看分析结果' : '修正分析结果'}${visibleAnomalies.length ? `（${visibleAnomalies.length}）` : ''}</button></div></div>
       <div class="page-header result-detail-header"><div><div class="result-title-line"><h1 class="page-title">课堂分析结果</h1>${classroomTypeTop}</div><div class="page-subtitle">${scopeLine}${escapeHtml(room(ss.roomId).name)} · ${escapeHtml(klass(ss.classId).name)} · ${escapeHtml(person(ss.teacherId).name)}</div></div></div>
+      `}
       <div class="card video-panel analysis-video-panel"><div class="video-stage classroom-multi-stage">${playerMarkup}</div>
         <video class="native-master-player" data-master-player data-player-primary-source="${primaryCamera.id}" src="${primaryCamera.src}" controls playsinline preload="metadata" aria-label="课堂视频播放控制"></video>
       </div>
@@ -1479,7 +1538,7 @@
     const editorKey=`${draft.id}:${a.id}`;
     const isEditing=!readOnly&&Boolean(ui.anomalyEditor[editorKey]);
     const snapshot = task(draft.taskId)?.ruleSnapshot?.enabledTypes ? task(draft.taskId).ruleSnapshot : db.rules[ss.schoolId];
-    const editableTypes = db.anomalyTypes.filter((item) => categoryGroupId(item.category) === (isTeacher ? 'teacher' : 'student') && snapshot?.enabledTypes?.[item.id] === true);
+    const editableTypes = db.anomalyTypes.filter((item) => categoryGroupId(item.category) === (isTeacher ? 'teacher' : 'student') && snapshot?.enabledTypes?.[item.id] === true && seed.metricSupported(item.id, ss));
     const shownTime = draft._timeInputs?.[a.id] ?? lessonClock(ss, a.occurredSecond);
     const fieldError = draft._validationError?.id === a.id ? draft._validationError.message : '';
     const editFields=`<div class="form-grid anomaly-edit-fields">
@@ -1503,23 +1562,27 @@
 
   function bindClueDetail(source, draft, ss, anomaly, activeIndex) {
     document.getElementById('back-clues').addEventListener('click', () => navigate('clues'));
-    document.querySelector('[data-detail-action="remote-shout"]')?.addEventListener('click', () => showRemoteShoutDrawer(source, ss, ui.role === 'region'));
-    document.querySelector('[data-detail-action="invite-review"]')?.addEventListener('click', () => showInviteReviewDrawer(source, ss, ui.role === 'region'));
-    document.querySelector('[data-detail-action="text-review"]')?.addEventListener('click', () => showTextReviewDrawer(source, ss, ui.role === 'region'));
-    document.querySelector('[data-detail-action="rubric-review"]')?.addEventListener('click', () => showRubricReviewDrawer(source, ss, ui.role === 'region'));
+    bindPatrolActions(source, ss);
     window.AIPCMedia.attach({ root: document.querySelector('.analysis-video-panel'), state: ui.mediaState[source.id], bounds: lessonSceneBounds(ss), clock: second => lessonClock(ss,second), available: (camera,second) => cameraAvailable(ss,camera,second), onFailure: camera => { (ui.mediaFailures[ss.id] ||= {})[camera] = true; } });
     document.querySelectorAll('[data-seek-lesson]').forEach((el)=>el.addEventListener('click',()=>{const index=Number(el.dataset.seekLesson);ui.activeAnomaly[source.id]=index;ui.detailPlayback[source.id]=draft.anomalies[index]?.occurredSecond||0;renderApp();}));
     if(ui.analysisDrawer[source.id]) showAnalysisDrawer(source,getClueDraft(source.id),ss,ui.role==='region');
   }
 
+  function bindPatrolActions(source, ss) {
+    document.querySelector('[data-detail-action="remote-shout"]')?.addEventListener('click', () => showRemoteShoutDrawer(source, ss, ui.role === 'region'));
+    document.querySelector('[data-detail-action="invite-review"]')?.addEventListener('click', () => showInviteReviewDrawer(source, ss, ui.role === 'region'));
+    document.querySelector('[data-detail-action="text-review"]')?.addEventListener('click', () => showTextReviewDrawer(source, ss, ui.role === 'region'));
+    document.querySelector('[data-detail-action="rubric-review"]')?.addEventListener('click', () => showRubricReviewDrawer(source, ss, ui.role === 'region'));
+  }
+
   function showAnalysisDrawer(source, draft, ss, readOnly) {
     draft = readOnly ? clone(clue(source.id)) : getClueDraft(source.id);
     ui.analysisDrawer[source.id] = true;
-    const visibleAnomalies = draft.anomalies.filter((a)=>!a.deleted);
+    const visibleAnomalies = draft.anomalies.filter((a)=>!a.deleted && seed.metricSupported(a.typeId, ss));
     const requestedIndex = Math.min(ui.activeAnomaly[source.id] || 0, Math.max(0, draft.anomalies.length - 1));
     let activeIndex = requestedIndex;
     let anomaly = draft.anomalies[activeIndex];
-    if (!anomaly || anomaly.deleted) {
+    if (!anomaly || anomaly.deleted || !seed.metricSupported(anomaly.typeId, ss)) {
       anomaly = visibleAnomalies[0];
       activeIndex = anomaly ? draft.anomalies.indexOf(anomaly) : -1;
     }
@@ -1654,7 +1717,7 @@
     const low = Math.min(...values);
     const trend = values[values.length - 1] > values[0] ? '整体上升' : values[values.length - 1] < values[0] ? '整体下降' : '整体平稳';
     const result = status.state === 'normal'
-      ? `<div class="participation-detail-heading"><div><span>学生参与度</span><strong>正常 · ${insight.participation} 分</strong></div><span class="tag green">处于学校设定正常范围</span></div><div class="participation-chart-large">${participationTrendChart(values)}<div class="participation-axis"><span>开始</span><span>20 分钟</span><span>结束</span></div></div><div class="participation-detail-metrics"><div><span>课堂峰值</span><strong>${peak} 分</strong></div><div><span>课堂低点</span><strong>${low} 分</strong></div><div><span>变化趋势</span><strong>${trend}</strong></div></div><p class="muted">综合举手、发言、起立、书写等课堂事件计算。本节课已完成分析，未触发“学生参与度低”异常。</p>`
+      ? `<div class="participation-detail-heading"><div><span>学生参与度</span><strong>正常 · ${insight.participation}%</strong></div><span class="tag green">处于学校设定正常范围</span></div><div class="participation-chart-large">${participationTrendChart(values)}<div class="participation-axis"><span>开始</span><span>20 分钟</span><span>结束</span></div></div><div class="participation-detail-metrics"><div><span>课堂峰值</span><strong>${peak}%</strong></div><div><span>课堂低点</span><strong>${low}%</strong></div><div><span>变化趋势</span><strong>${trend}</strong></div></div><p class="muted">按学生画面识别的抬头率统计。本节课已完成分析，未触发“学生参与度低”异常。</p>`
       : status.state === 'issue'
         ? `<div class="participation-detail-heading"><div><span>学生参与度</span><strong>需关注</strong></div><span class="tag orange">已触发异常规则</span></div><p class="muted">本节课已命中“学生参与度低”规则，可在分析详情的关键异常片段回看对应时段。</p>`
         : '';
@@ -1986,6 +2049,18 @@
     });
   }
 
+  function showRuleModelField(schoolId) {
+    return (db.boundDevices || seed.demoBoundDevices).filter(d => d.schoolId === schoolId).length >= 2;
+  }
+
+  function ruleModelField(typeId, show) {
+    return show ? `<div class="rule-model-field"><strong>${escapeHtml(seed.modelSupportLabel(typeId))}</strong></div>` : '';
+  }
+
+  function ruleColumnHeader(show) {
+    return `<div class="rule-row rule-column-header${show?' has-models':''}" aria-hidden="true"><span>指标</span><span>当前定义</span>${show?'<span>机型</span>':''}<span>启停</span><span>操作</span></div>`;
+  }
+
   function rulesPage() {
     const viewSchoolId=ui.role==='school'?ui.schoolId:(ui.ruleSchoolId||'s1');
     const readOnly=ui.role==='region';
@@ -1994,6 +2069,7 @@
     const draft=readOnly?currentRule:ui.ruleDrafts[viewSchoolId];
     const hasChanges=!readOnly&&JSON.stringify(draft)!==JSON.stringify(db.rules[viewSchoolId]);
     const classroomTypeEnabled=draft.classroomTypeEnabled!==false;
+    const showModels=showRuleModelField(viewSchoolId);
     const groups=['teacher','student'];
     const windowFields=[['preClassMinutes','课前分析时长'],['postClassMinutes','课后分析时长']].map(([key,label])=>{
       const value=draft[key]??10; const error=readOnly?'':ruleWindowError(value);
@@ -2004,19 +2080,19 @@
       <div class="rule-version-panel"><div><span>当前学校</span><strong>${escapeHtml(school(viewSchoolId)?.name || '—')}</strong></div><div><span>最近生效</span><strong>${fmtDate(currentRule.effectiveFrom || currentRule.updatedAt)}</strong></div><div><span>操作人</span><strong>${escapeHtml(currentRule.updatedBy || '系统管理员')}</strong></div><p>本规则仅适用于生效后新开始的课堂；已经开始的课堂继续使用课表开始时锁定的规则快照。</p></div>
       <div class="rule-layout${readOnly?' read-only':''}"><nav class="rule-nav"><a data-scroll="rule-window">分析时段</a><a data-scroll="rule-classroom">课堂整体</a><a data-scroll="rule-teacher">教师课堂行为</a><a data-scroll="rule-student">学生行为</a></nav><div>
         <section class="card rule-section" id="rule-window"><div class="card-header"><div><div class="card-title">分析时段</div><div class="muted">严格以课表开始、结束时间为边界；以下配置全校统一生效</div></div></div><div class="card-body">${windowFields}</div></section>
-        <section class="card rule-section" id="rule-classroom"><div class="card-header"><div><div class="card-title">课堂整体</div><div class="muted">课堂类型是独立结果指标，不计入业务异常统计</div></div></div><div class="card-body"><div class="rule-row${classroomTypeEnabled?'':' is-disabled'}"><div><div class="rule-name">课堂类型</div><div class="rule-desc">识别整堂课堂属于讲授课或练习课</div><small class="rule-profile-line">整堂课堂 · 课表学科与课堂画面</small></div><div class="rule-definition-summary"><span>当前定义</span><strong>讲授课 / 练习课</strong></div><label><input class="switch classroom-type-enabled" type="checkbox" ${classroomTypeEnabled?'checked':''} ${readOnly?'disabled':''}/> ${classroomTypeEnabled?'已启用':'已停用'}</label><span class="rule-setting-note">独立结果</span></div></div></section>
-        ${groups.map((group)=>ruleTypeSection(group,draft,readOnly)).join('')}
+        <section class="card rule-section" id="rule-classroom"><div class="card-header"><div><div class="card-title">课堂整体</div><div class="muted">课堂类型是独立结果指标，不计入业务异常统计</div></div></div><div class="card-body">${ruleColumnHeader(showModels)}<div class="rule-row${showModels?' has-models':''}${classroomTypeEnabled?'':' is-disabled'}"><div><div class="rule-name">课堂类型</div><div class="rule-desc">识别整堂课堂属于授课或全堂考试/练习</div><small class="rule-profile-line">整堂课堂 · 课表学科与课堂画面</small></div><div class="rule-definition-summary"><span>当前定义</span><strong>授课 / 全堂考试/练习</strong></div>${ruleModelField('classroom_type',showModels)}<label><input class="switch classroom-type-enabled" type="checkbox" ${classroomTypeEnabled?'checked':''} ${readOnly?'disabled':''}/> ${classroomTypeEnabled?'已启用':'已停用'}</label><span class="rule-setting-note">独立结果</span></div></div></section>
+        ${groups.map((group)=>ruleTypeSection(group,draft,readOnly,showModels)).join('')}
         ${readOnly?'':`<div class="rule-footer${hasChanges?' is-sticky':''}"><button class="btn" id="discard-rules" ${hasChanges?'':'disabled'}>恢复当前规则</button><button class="btn primary" id="save-rules" ${hasChanges?'':'disabled'}>保存巡课规则</button></div>`}
       </div></div>
     </section>`;
     return {html,setup:()=>bindRules(viewSchoolId,draft,readOnly)};
   }
 
-  function ruleTypeSection(group,draft,readOnly) {
+  function ruleTypeSection(group,draft,readOnly,showModels=false) {
     const groupMeta=db.categoryGroups[group];
-    const ruleRow=(t)=>{const enabled=Boolean(draft.enabledTypes[t.id]);return `<div class="rule-row${enabled?'':' is-disabled'}"><div><div class="rule-name">${escapeHtml(t.label)}</div><div class="rule-desc">${escapeHtml(t.ruleLabel||'达到判定条件后生成异常项')}</div><small class="rule-profile-line">${escapeHtml(`${t.applicableScene || anomalyScene(t.id)} · ${t.signalSource || '课堂音视频'}`)}</small></div><div class="rule-definition-summary"><span>当前定义</span><strong>${escapeHtml(ruleCriteriaSummary(t,draft))}</strong></div><label><input class="switch rule-type" type="checkbox" value="${t.id}" ${enabled?'checked':''} ${readOnly?'disabled':''}/> ${enabled?'已启用':'已停用'}</label><button class="btn small rule-setting-button" data-edit-rule-criteria="${t.id}">${readOnly?'查看定义':'设置'}</button></div>`;};
+    const ruleRow=(t)=>{const enabled=Boolean(draft.enabledTypes[t.id]);return `<div class="rule-row${showModels?' has-models':''}${enabled?'':' is-disabled'}"><div><div class="rule-name">${escapeHtml(t.label)}</div><div class="rule-desc">${escapeHtml(t.ruleLabel||'达到判定条件后生成异常项')}</div><small class="rule-profile-line">${escapeHtml(`${t.applicableScene || anomalyScene(t.id)} · ${t.signalSource || '课堂音视频'}`)}</small></div><div class="rule-definition-summary"><span>当前定义</span><strong>${escapeHtml(ruleCriteriaSummary(t,draft))}</strong></div>${ruleModelField(t.id,showModels)}<label><input class="switch rule-type" type="checkbox" value="${t.id}" ${enabled?'checked':''} ${readOnly?'disabled':''}/> ${enabled?'已启用':'已停用'}</label><button class="btn small rule-setting-button" data-edit-rule-criteria="${t.id}">${readOnly?'查看定义':'设置'}</button></div>`;};
     const sceneGroups = `<div class="rule-scene-group">${groupMeta.categoryIds.flatMap((category) => db.anomalyTypes.filter((t) => t.category === category)).map(ruleRow).join('')}</div>`;
-    return `<section class="card rule-section" id="rule-${group}"><div class="card-header"><div><div class="card-title">${escapeHtml(groupMeta.label)}</div></div></div><div class="card-body">${sceneGroups}</div></section>`;
+    return `<section class="card rule-section" id="rule-${group}"><div class="card-header"><div><div class="card-title">${escapeHtml(groupMeta.label)}</div></div></div><div class="card-body">${ruleColumnHeader(showModels)}${sceneGroups}</div></section>`;
   }
 
   function bindRules(schoolId,draft,readOnly) {
@@ -2158,18 +2234,24 @@
   function notFoundPage(message) { return {html:`<section class="page-body"><div class="card empty-state"><div class="empty-icon">?</div><div>${escapeHtml(message)}</div><button class="btn primary" id="go-home">返回巡课看板</button></div></section>`,setup:()=>{document.getElementById('go-home').addEventListener('click',()=>navigate('dashboard'));}}; }
   function noPermissionPage() { return {html:'<section class="page-body"><div class="card empty-state"><div class="empty-icon">⊘</div><div>暂无权限查看该内容</div><span class="muted">请切换到有权限的学校范围，或返回分析结果列表。</span><button class="btn primary" id="permission-back">返回分析结果</button></div></section>',setup:()=>{document.getElementById('permission-back')?.addEventListener('click',()=>navigate('clues'));}}; }
 
+  function liveModule() {
+    return ui.liveModule ||= window.AIPCLive.create({ database: () => db, persist: saveDB, ui, escapeHtml, render: renderApp, navigate, toast, session, clue, task, categoryMatches, inDateRange, fmtDate, noPermissionPage, bindPatrolActions, reportPage: clueDetailPage });
+  }
+
   function renderApp() {
     window.AIPCMedia?.destroy();
+    ui.liveModule?.cleanup();
     portal.innerHTML='';
     ui.portalGuard = null;
     ui.modalCancel = null;
     ui.renderedHash = location.hash;
     const route=routeInfo(); let result; let active=route.page;
     if(route.page==='dashboard')result=dashboardPage();
-    else if(route.page==='clues'&&route.id){result=clueDetailPage(route.id);active='clues';}
+    else if(route.page==='clues'&&route.id){const live=window.AIPCLive && liveModule().get(route.id);result=live ? liveModule().detail(route.id) : clueDetailPage(route.id);active=live && liveModule().origin()==='realtime' ? 'realtime' : 'clues';}
     else if(route.page==='clues')result=clueListPage();
     else if(route.page==='tasks')result=notFoundPage('页面不存在');
     else if(route.page==='rules')result=rulesPage();
+    else if(route.page==='realtime'&&window.AIPCLive)result=liveModule().page();
     else if(route.page==='messages')result=notFoundPage('页面不存在');
     else if(route.page==='quality')result=notFoundPage('页面不存在');
     else result=notFoundPage('页面不存在');
@@ -2188,7 +2270,7 @@
     const target=event.target instanceof Element ? event.target.closest('[data-detail-action]') : null;
     if(!target) return;
     const route=routeInfo(); if(route.page!=='clues'||!route.id) return;
-    const source=clue(route.id); if(!source) return;
+    const source=clue(route.id) || (window.AIPCLive ? clue(liveModule().get(route.id)?.reportId) : null); if(!source) return;
     const ss=session(source.sessionId); if(!ss) return;
     if(target.dataset.detailAction==='management') { ui.analysisDrawer[source.id]=true; showAnalysisDrawer(source,getClueDraft(source.id),ss,ui.role==='region'); }
     if(target.dataset.detailAction==='participation') showParticipationDrawer(source,ss);
